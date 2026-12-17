@@ -35,7 +35,12 @@ class ModelCatalogTests(unittest.TestCase):
             for spec in getattr(setup, "OWN_PATH_FAMILIES", {}).values()
             for model in spec["models"]
         )
+        for table in ("INKLING_FAMILIES", "HY4_FAMILIES", "LING32_FAMILIES", "QWEN4_FAMILIES"):
+            for spec in getattr(setup, table, {}).values():
+                expected_names.update(f"{spec['name']}-{model.lower()}" for model in spec["models"])
         self.assertEqual(expected_names, set(labels))
+        if hasattr(setup, "INKLING_FAMILIES"):
+            self.assertEqual("Inkling-2-Mini SQ-10", labels["inkling-2-mini-sq-10"])
         self.assertEqual("Qwen3.8-Flash-Next (ISTA-DASLab GSQ-RCO) IQ3_S",
                          labels["qwen3.8-flash-next-iq3_s"])
         self.assertEqual("Qwen3.8-Flash-Next (Unsloth) Q8_0",

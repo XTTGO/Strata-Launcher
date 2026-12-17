@@ -17,7 +17,9 @@ $testRoot = (Resolve-Path 'launcher\tests\.tmp').Path
 $testDirectory = Join-Path $testRoot ('strata-benchmark-settings-' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $testDirectory)
 try {
-    $script:PresetSpecs=(& (Resolve-Path '.venv\Scripts\python.exe').Path -m launcher.benchmark.runner list-presets) | ConvertFrom-Json
+    . .\launcher\Strata-Launcher-Environment.ps1
+    $python = Join-Path (Get-StrataRuntimeRoot (Get-Location).Path) '.venv\Scripts\python.exe'
+    $script:PresetSpecs=(& $python -m launcher.benchmark.runner list-presets) | ConvertFrom-Json
     $SettingsPath = Join-Path $testDirectory 'benchmark-settings.json'
     $preset = [pscustomobject]@{ SelectedItem = 'standard' }
     $rounds = [pscustomobject]@{ Value = 1 }

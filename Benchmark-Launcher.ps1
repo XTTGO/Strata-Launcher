@@ -9,7 +9,9 @@ $VersionPath = Join-Path $LauncherDir 'VERSION.txt'
 $LauncherVersion = if (Test-Path -LiteralPath $VersionPath -PathType Leaf) { (Get-Content -LiteralPath $VersionPath -Raw -Encoding UTF8).Trim() } else { 'unversioned' }
 $RunStateHelper = Join-Path $LauncherDir 'benchmark\Run-State.ps1'
 . $RunStateHelper
-$Root = Split-Path -Parent $LauncherDir
+. (Join-Path $LauncherDir 'Strata-Launcher-Environment.ps1')
+$Root = Get-StrataRuntimeRoot (Resolve-StrataLauncherRoot -LauncherDirectory $LauncherDir)
+Initialize-StrataRuntime -Root $Root
 $Py = Join-Path $Root '.venv\Scripts\python.exe'
 $RunnerModule = 'benchmark.runner'
 $DataDir = Join-Path $LauncherDir 'data'

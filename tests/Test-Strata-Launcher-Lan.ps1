@@ -56,8 +56,10 @@ try {
         throw 'LAN address hint includes public, loopback or link-local addresses.'
     }
 
-    $runtimeProgram = Resolve-StrataLanFirewallProgram -VenvPythonPath 'D:\AI\Strata\.venv\Scripts\python.exe'
-    $expectedProgram = & 'D:\AI\Strata\.venv\Scripts\python.exe' -c 'import sys; print(sys._base_executable)'
+    . .\launcher\Strata-Launcher-Environment.ps1
+    $python = Join-Path (Get-StrataRuntimeRoot (Get-Location).Path) '.venv\Scripts\python.exe'
+    $runtimeProgram = Resolve-StrataLanFirewallProgram -VenvPythonPath $python
+    $expectedProgram = & $python -c 'import sys; print(sys._base_executable)'
     if (-not [string]::Equals($runtimeProgram,[string]$expectedProgram,[StringComparison]::OrdinalIgnoreCase)) {
         throw 'Firewall program does not match the Python runtime image.'
     }

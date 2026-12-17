@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import socket
 import subprocess
 import threading
@@ -185,10 +186,12 @@ def start_server(
     env = None
     config_env = snapshot.config.get("env")
     if isinstance(config_env, dict):
-        import os
-
         env = os.environ.copy()
         env.update({str(k): str(v) for k, v in config_env.items()})
+    portable = paths.root / "portable"
+    if (portable / "Strata/settings.json").is_file():
+        env = (env or os.environ.copy()) | {"APPDATA": str(portable), "LOCALAPPDATA": str(portable),
+                                           "STRATA_COMPONENTS_DIR": str(paths.root / "components")}
     started = time.time()
     process = subprocess.Popen(
         command,
@@ -210,7 +213,7 @@ def start_server(
             if process.poll() is not None:
                 raise RuntimeError(f"Strata Server 启动退出，exit={process.returncode}，日志：{log_path}")
             health = _health(snapshot.port)
-            if health and str(health.get("status", "ok")).lower() in {"ok", "ready"}:
+            if health and health.get("loaded") is not False and str(health.get("status", "ok")).lower() in {"ok", "ready"}:
                 reported_model = str(health.get("model") or "")
                 if reported_model and reported_model != snapshot.model_name:
                     raise RuntimeError(

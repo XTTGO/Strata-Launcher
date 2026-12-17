@@ -1,7 +1,7 @@
 Strata 辅助启动器（适用于已经安装好 Strata 的 Windows 用户）
 ===========================================================
 
-启动器版本：0.1.12（独立于 Strata 官方版本；针对 Strata v0.2.7.1 源码安装版完成兼容性检查）。本版修复「更新引擎（Qwen）」在替换前核对签名暂存版本时的引号丢失：PowerShell 会删掉交给 python.exe 的参数内层双引号，Python 于是读到 setup.home() / engine-feed 并报 NameError，更新被误报成"暂存版本与官方不一致"而没有替换引擎（下载与验签其实已成功）。本机已用修复后的入口把 Qwen 引擎由 0.1.50 升到 0.1.52（旧引擎留在 engine\.previous）并真实启动模型，/health 报 loaded: true；DeepSeek 引擎为 0.1.52。Qwen 和 DeepSeek 的新版速度开关需官方 0.1.52 引擎，DeepSeek 图像输入还需带视觉塔的模型包；旧引擎上控件保持禁用。新版图像与速度收益未做对照验收。更新内容与验证边界见 CHANGELOG.md，发布流程见 docs\RELEASE.md。
+启动器开发版 0.1.13-dev.2，依据 Strata v0.2.32 源码适配模型参数，本次代码尚未运行验证。先安装好 Strata，再复制 launcher 文件夹即可。启动器直接使用 Strata 已有的 Python 环境。
 
 这套启动器独立维护，但运行时依赖已经安装完成的 Strata。它不是模型、引擎或 Python 环境的替代安装包。
 当前只支持通过 START-HERE.bat 从源码安装的 Windows 版 Strata；官方 App 和独立 Terminal 的目录及进程管理方式不同，不能把此包直接放进去使用。
@@ -13,9 +13,12 @@ Strata 辅助启动器（适用于已经安装好 Strata 的 Windows 用户）
 
 <Strata 根目录>\
   START-HERE.bat
-  serve\
-  engine\
-  strata-模型名.json
+  terminal\
+    .venv\
+    serve\
+    engine\
+    components\
+    strata-模型名.json
   launcher\
     Strata-Launcher.bat
 
@@ -24,14 +27,14 @@ Strata 辅助启动器（适用于已经安装好 Strata 的 Windows 用户）
 launcher\Strata-Launcher.bat
 
 启动器会根据自身位置识别 Strata 根目录，因此 Strata 可以位于任意盘符，也可以位于带空格的路径中。首次打开时会检查官方入口、Python 环境、服务、引擎、测试工具和至少一个模型配置；如果位置不对或安装不完整，会列出缺少的项目。
-启动器会读取官方 setup.py 的 MIN_ENGINE 兼容下限，并核对 engine/BUILD.json；本地编译引擎还会对照源码构建目标。旧引擎会显示警告但仍可启动，安装信息缺失时会提示先检查更新。
+下文中的 setup.py、.venv、模型配置和引擎目录均相对于运行目录。新版为 terminal，旧版为 Strata 根目录。主引擎按 setup.py 的 MIN_ENGINE 检查，专用引擎由已安装的 Strata 解析。
 
 前提
 ----
 
 - Windows 10 或 Windows 11。
 - 已经通过官方 START-HERE.bat 完成 Strata 和至少一个模型的安装。
-- Strata 根目录中存在 .venv、serve、engine 和 strata-*.json。
+- 运行目录中存在 .venv、serve、所需的引擎和 strata-*.json。
 - 模型文件继续使用接收者自己的 Strata 数据目录；分享包不包含模型文件。
 
 主要文件
@@ -83,15 +86,20 @@ GPU PLACEMENT 区域列出当前 CUDA 引擎可用的 NVIDIA 显卡。未勾选�
 模型与设置
 ----------
 
-模型配置仍由接收者的 Strata 根目录中的 strata-*.json 提供。官方全局设置仍位于当前 Windows 用户的 AppData\Roaming\Strata\settings.json。启动器没有自带模型路径，也不会使用打包者电脑上的选择、备份或报告。
+启动器从运行目录读取 strata-*.json。常规安装沿用当前用户的 AppData\Roaming\Strata\settings.json。
+便携安装在运行目录放置 portable\Strata\settings.json，并将专用引擎安装到 components。请通过 launcher\Strata-Launcher.bat 启动，以便应用进程内的目录设置。直接双击官方 START-HERE.bat 不会加载启动器的隔离设置。
+本地导入支持已识别的 GGUF 及 Inkling .strata 文件。Inkling 导入默认使用纯文本并关闭草稿。官方安装流程可能联网获取缺失文件，严格限定模型来源时请先备齐模型和分词器并离线安装。
 
-“刷新模型列表”会重新读取配置并检查其引用的 GGUF 文件和专家包。组件缺失的配置暂时不会显示在可选列表，配置文件不会被删除；恢复组件并再次刷新即可重新出现。若当前模型已失效，刷新时会选择仍可用的模型；若全部模型组件都缺失，会提示先恢复或重新安装。
+“刷新模型列表”会检查模型文件、专家包和专用引擎组件。暂时不可用的配置会隐藏，文件保留，恢复后可重新刷新。
 
 每次打开启动器时，会校验当前 setup.py 和 model_catalog.py 的内容：没有变化就复用 launcher\data\model-catalog-cache.json；变化后由 model_catalog.py 重新提取官方支持清单和下载来源。新增本地模型配置每次打开仍会立即扫描，不依赖目录缓存。能确认量化作者时显示作者；只能确认 Hugging Face 发布者时标为 HF: 发布者；来源不足时保留原始 model_name。提取失败时继续使用内置兼容映射，并在界面状态栏提示。显示名不写回配置，也不改变模型文件或 Benchmark 记录中的原始 model_name。
 
 保存模型设置时，启动器只更新界面中可编辑的采样参数，并保留配置中未展示的参数。官方兼容别名 repeat_penalty / repeat_last_n 会在读取时识别、保存时统一为 repetition_penalty / penalty_last_n；惩罚回看 token 数为 0 时也会按 0 保存。
 
-主启动器的“使用预设”分为“快速直答”（不思考）、“日常通用”（中等思考）和“Agent / 深度思考”（高强度思考）。按 Qwen3.8-Flash-Next 官方建议，快速直答使用非思考采样：Temperature 0.7、Top-p 0.8、Presence penalty 1.5；另外两档使用思考采样：Temperature 1、Top-p 0.95、Presence penalty 0。三档均使用 Top-k 20、Min-p 0、Repetition penalty 1、Frequency penalty 0，清除固定随机种子、API 默认输出上限与思考 token 上限。官方也提醒较高 Presence penalty 偶尔可能造成语言混杂或性能下降，遇到这种情况可手动调低并保存为“自定义”。预设只填入生成参数，不改上下文、KV、显存、并行请求数、端口或视觉配置。选择预设后仍需点击“仅保存设置”或“保存并启动”才会写入模型配置；保存时思考强度也写入模型配置。打开已有配置时按界面中的生成参数显示匹配预设；手动改动其中一项则显示“自定义”，恢复完全一致的参数后重新显示对应预设。客户端在请求中显式传入的参数仍优先。官方建议见 https://huggingface.co/Qwen/Qwen3.8-Flash-Next 。
+选择模型后点击“切换”重新加载该模型的设置。请先保存需要保留的修改。已运行的推理服务需停服再启动才能更换模型。
+“官方默认”清除启动器管理的采样和思考覆盖项。“快速直答”“日常通用”“Agent / 深度思考”分别选择 none、medium、high，采样字段按当前模型的生成规则写入。Inkling 的 none 仍可能产生内部思考。Hy4 原生引擎把 low 和 medium 映射为 high。
+Qwen4 按模型和当前引擎读取上下文、并发与 KV 选项。Inkling 的 KV 选项按后端提供。Hy4 GGUF 与原生版分别读取配置。Ling 仅开放温度、Top-p、Top-k 和种子作为采样参数。未开放的视觉、草稿、设备和专家分配参数由官方配置管理。
+本次未运行模型切换、配置保存或推理测试。
 
 视觉输入：如果官方安装已提供 strata-vision.exe、对应模型的 mmproj 和 engine\BUILD.json，首次在启动器中勾选“启用图像输入”并保存时，会按当前模型路径生成视觉配置和 --vision 参数；GPU/CPU 模式取自 BUILD.json。已有的视觉配置或备用 .vision.json 优先保留。启动器只编辑配置，不下载或编译缺少的视觉组件。若首次安装时未选择视觉，请先在 Strata 根目录运行 START-HERE.bat --setup --vision gpu（AMD 使用 cpu），完成官方安装后再打开启动器。
 
@@ -108,6 +116,8 @@ Windows 防火墙规则不会因勾选或保存而自动修改。点击“Firewa
 
 更新引擎（Qwen / DeepSeek）
 --------------------------
+
+以下说明适用于提供对应更新函数的历史版本。v0.2.32 中的 Inkling 专用组件请通过官方安装程序管理。
 
 官方 UPDATE.bat 只在预编译引擎低于 setup.py 的 MIN_ENGINE 兼容下限时才替换引擎。新的 Strata 版本即使随附了更新的引擎（例如 0.2.6 的 Qwen 引擎 0.1.50），已经装了旧引擎（如 0.1.48）的安装也不会被自动升级——更新日志末尾的“ready-made engine already installed”是预期行为，不是失败。DeepSeek-V4.1-Flash 的引擎更是另一条链：官方 UPDATE.bat 和 strata update 都不碰它，官方只在 DeepSeek 安装流程末尾升级它。
 
@@ -134,7 +144,7 @@ Windows 防火墙规则不会因勾选或保存而自动修改。点击“Firewa
 4. 开始测试；需要中止时使用“安全停止”以保留部分报告。
 5. 完成后打开本机 launcher\reports 中的 HTML 报告。
 
-Benchmark 只读取接收者自己的官方程序和根目录模型配置。测试设置写入本次报告目录中的临时配置副本，不修改原始模型 JSON 或官方 settings.json。
+Benchmark 使用运行目录中的模型配置，在报告目录里生成配置副本，不修改原始模型 JSON 或官方 settings.json。
 
 分享包内带有本版 Benchmark 使用的 Needle 与并发测量脚本；Benchmark 优先使用包内版本，不要求修改接收者 Strata 根目录的同名官方工具。
 

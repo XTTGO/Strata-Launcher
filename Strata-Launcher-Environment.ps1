@@ -1,11 +1,43 @@
-﻿function Get-StrataLauncherEnvironment {
+﻿function Get-StrataRuntimeRoot([string]$SourceRoot) {
+    if (Test-Path -LiteralPath (Join-Path $SourceRoot 'terminal\setup.py') -PathType Leaf) {
+        return Join-Path $SourceRoot 'terminal'
+    }
+    return $SourceRoot
+}
+
+function Initialize-StrataRuntime([string]$Root) {
+    # Opt in only for a portable installation. Ordinary source installs keep their own settings.
+    $portable = Join-Path $Root 'portable'
+    if (Test-Path -LiteralPath (Join-Path $portable 'Strata\settings.json') -PathType Leaf) {
+        $env:APPDATA = $portable
+        $env:LOCALAPPDATA = $portable
+        $env:STRATA_COMPONENTS_DIR = Join-Path $Root 'components'
+        $env:PYTHONNOUSERSITE = '1'
+        $env:PYTHONUTF8 = '1'
+        $env:PYTHONPATH = $null
+        $env:PYTHONHOME = $null
+    }
+}
+
+function Get-StrataEngineSourcePath([string]$Root) {
+    if ((Split-Path $Root -Leaf) -eq 'terminal') {
+        $path = Join-Path (Split-Path $Root -Parent) 'engine\CMakeLists.txt'
+        if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    }
+    return Join-Path $Root 'CMakeLists.txt'
+}
+
+function Get-StrataLauncherEnvironment {
     param(
         [Parameter(Mandatory=$true)][string]$LauncherDirectory
     )
 
     $launcher = [IO.Path]::GetFullPath($LauncherDirectory)
-    $root = Resolve-StrataLauncherRoot -LauncherDirectory $launcher
-    $rootParent = Split-Path -Parent $root
+    $sourceRoot = Resolve-StrataLauncherRoot -LauncherDirectory $launcher
+    $root = Get-StrataRuntimeRoot $sourceRoot
+    Initialize-StrataRuntime $root
+    $rootParent = Split-Path -Parent $sourceRoot
+    if (Test-Path -LiteralPath (Join-Path $root 'portable\Strata\settings.json')) { $rootParent = $sourceRoot }
     $defaultDataDirectory = Join-Path $rootParent 'Strata-data'
 
     $hasDeepSeekConfig = $false
@@ -17,10 +49,10 @@
     }
     $deepSeekEngine = Get-StrataDeepSeekEngineStatus -Root $root
     $required = [ordered]@{
-        'START-HERE.bat' = Join-Path $root 'START-HERE.bat'
+        'START-HERE.bat' = Join-Path $sourceRoot 'START-HERE.bat'
         '.venv\Scripts\python.exe' = Join-Path $root '.venv\Scripts\python.exe'
         'serve\server.py' = Join-Path $root 'serve\server.py'
-        'UPDATE.bat' = Join-Path $root 'UPDATE.bat'
+        'UPDATE.bat' = Join-Path $sourceRoot 'UPDATE.bat'
         'tools\calibrate.py' = Join-Path $root 'tools\calibrate.py'
         'tools\needle_bench.py' = Join-Path $root 'tools\needle_bench.py'
         'tools\serve_load.py' = Join-Path $root 'tools\serve_load.py'
@@ -30,12 +62,11 @@
     } | ForEach-Object { $_.Key })
     $hasQwenEngine = Test-Path -LiteralPath (Join-Path $root 'engine\strata.exe') -PathType Leaf
     $deepSeekCovers = ($hasDeepSeekConfig -and $null -ne $deepSeekEngine.InstalledVersion)
-    if (-not $hasQwenEngine -and -not $deepSeekCovers) { $missing += 'engine\strata.exe' }
     $engineStatus = Get-StrataEngineVersionStatus -Root $root
-    $strataVersion = Get-StrataSourceVersion -Root $root
+    $strataVersion = Get-StrataSourceVersion -Root $sourceRoot
     $engineIssue = [string]$engineStatus.Issue
     $engineWarning = [string]$engineStatus.Warning
-    if ($engineIssue -and -not $deepSeekCovers) { $missing += $engineIssue }
+    $componentEngines = @{}
 
     $modelCatalog = @()
     $catalogError = ''
@@ -56,6 +87,26 @@
                 $candidate = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
                 if (-not $candidate.exe -or $null -eq $candidate.args -or -not $candidate.model_name) { continue }
                 $missingModelFiles = @(Get-StrataMissingModelFiles -Config $candidate -ConfigPath $file.FullName)
+                $enginePath = ''
+                $engineVersion = ''
+                if ([string]$candidate.exe -like 'component:*') {
+                    $key = [string]$candidate.exe + '|' + [string]$candidate.backend + '|' + [string]$candidate.gpu
+                    if (-not $componentEngines.ContainsKey($key)) {
+                        try {
+                            $componentEngines[$key] = Read-StrataModelCatalogFromSetup -LauncherDirectory $launcher -ComponentConfig $file.FullName
+                        } catch {
+                            $componentEngines[$key] = @{ error = $_.Exception.Message }
+                        }
+                    }
+                    $component = $componentEngines[$key]
+                    $enginePath = [string]$component.path
+                    $engineVersion = [string]$component.version
+                    if (-not $enginePath) {
+                        $missingModelFiles += "$($candidate.exe) $($component.error)".Trim()
+                    }
+                } elseif (-not $hasQwenEngine -and [string]$candidate.exe -match '(^|[\\/])strata\.exe$') {
+                    $missingModelFiles += 'engine\strata.exe'
+                }
                 if ($missingModelFiles.Count) {
                     [void]$unavailableModels.Add([pscustomobject]@{
                         ModelName = [string]$candidate.model_name
@@ -66,6 +117,8 @@
                 }
                 $label = Get-StrataModelLabel -ModelName ([string]$candidate.model_name) -Arch ([string]$candidate.arch) -Catalog $modelCatalog
                 [void]$modelConfigs.Add([pscustomobject]@{
+                    EnginePath = $enginePath
+                    EngineVersion = $engineVersion
                     Label = $label
                     Path = $file.FullName
                     ModelName = [string]$candidate.model_name
@@ -73,9 +126,14 @@
             } catch { }
         }
     }
+    $componentCovers = @($modelConfigs | Where-Object EnginePath).Count -gt 0
+    if (-not $deepSeekCovers -and -not $componentCovers) {
+        if (-not $hasQwenEngine) { $missing += 'engine\strata.exe' }
+        if ($engineIssue) { $missing += $engineIssue }
+    }
     Resolve-StrataModelLabelCollisions -ModelConfigs @($modelConfigs)
     if (-not $modelConfigs.Count) {
-        $missing += $(if ($unavailableModels.Count) { '模型文件或专家包（配置仍在，但引用的组件已缺失）' } else { 'strata-*.json（至少一个可用模型配置）' })
+        $missing += $(if ($unavailableModels.Count) { '模型文件或引擎组件（配置仍在）' } else { 'strata-*.json（至少一个可用模型配置）' })
     }
 
     $message = ''
@@ -83,7 +141,7 @@
         if ($engineIssue -and $missing.Count -eq 1) {
             $message = $engineIssue + "`r`n请等待官方更新完成，或检查 UPDATE.bat 的最终错误。"
         } elseif ($unavailableModels.Count -and $missing.Count -eq 1) {
-            $message = "发现 $($unavailableModels.Count) 个模型配置，但它们引用的 GGUF 文件或专家包已缺失。`r`n" +
+            $message = "发现 $($unavailableModels.Count) 个模型配置，但模型文件（GGUF / .strata）、专家包或引擎组件无法使用。$(@($unavailableModels[0].MissingFiles) -join ', ')`r`n" +
                 "配置文件没有被删除。请恢复模型文件或使用官方 START-HERE.bat 重新安装模型，然后重新打开启动器。"
         } else {
             $message = "启动器没有位于一个已安装完成的 Strata 目录中。`r`n`r`n" +
@@ -100,6 +158,7 @@
         IsReady = ($missing.Count -eq 0)
         LauncherDirectory = $launcher
         Root = $root
+        SourceRoot = $sourceRoot
         DefaultDataDirectory = $defaultDataDirectory
         Python = Join-Path $root '.venv\Scripts\python.exe'
         Server = Join-Path $root 'serve\server.py'
@@ -202,7 +261,7 @@ function Get-StrataEngineVersionStatus {
         if (-not $match.Success) { return $status }
         $minimum = [version]::new([int]$match.Groups[1].Value,[int]$match.Groups[2].Value,[int]$match.Groups[3].Value)
         $status.MinimumVersion = $minimum
-        $cmakePath = Join-Path $Root 'CMakeLists.txt'
+        $cmakePath = Get-StrataEngineSourcePath $Root
         if (Test-Path -LiteralPath $cmakePath -PathType Leaf) {
             $cmakeSource = Get-Content -LiteralPath $cmakePath -Raw -Encoding UTF8
             $sourceMatch = [regex]::Match($cmakeSource,'(?m)^project\(strata\s+VERSION\s+(\d+(?:\.\d+)+)\b')
@@ -249,7 +308,9 @@ function Get-StrataMissingModelFiles {
         if ([IO.Path]::IsPathRooted([string]$Config.cwd)) { [string]$Config.cwd }
         else { Join-Path $configDirectory ([string]$Config.cwd) }
     } else { $configDirectory }
-    foreach ($flag in @('--pack','--native','--native-dense-gguf','--gguf','--ple-gguf','--embd-gguf')) {
+    $weightFlags = @('--pack','--native','--native-dense-gguf','--gguf','--ple-gguf','--embd-gguf')
+    if ($Config.arch -in @('qwen4exp_q4_lite','ling32')) { $weightFlags += '--model' }
+    foreach ($flag in $weightFlags) {
         $value = ''
         foreach ($argsList in @($base,$user)) {
             $index = [Array]::IndexOf([string[]]$argsList,$flag)
@@ -272,7 +333,7 @@ function Get-StrataModelCatalog {
     )
 
     $launcher = [IO.Path]::GetFullPath($LauncherDirectory)
-    $root = Resolve-StrataLauncherRoot -LauncherDirectory $launcher
+    $root = Get-StrataRuntimeRoot (Resolve-StrataLauncherRoot -LauncherDirectory $launcher)
     $setup = Join-Path $root 'setup.py'
     $helper = Join-Path $launcher 'model_catalog.py'
     if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "找不到官方 setup.py：$setup" }
@@ -322,10 +383,10 @@ function Get-StrataModelCatalog {
 }
 
 function Read-StrataModelCatalogFromSetup {
-    param([Parameter(Mandatory=$true)][string]$LauncherDirectory)
+    param([Parameter(Mandatory=$true)][string]$LauncherDirectory, [string]$ComponentConfig = '', [string]$ProfileConfig = '')
 
     $launcher = [IO.Path]::GetFullPath($LauncherDirectory)
-    $root = Resolve-StrataLauncherRoot -LauncherDirectory $launcher
+    $root = Get-StrataRuntimeRoot (Resolve-StrataLauncherRoot -LauncherDirectory $launcher)
     $python = Join-Path $root '.venv\Scripts\python.exe'
     $helper = Join-Path $launcher 'model_catalog.py'
     if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw "找不到官方 Python：$python" }
@@ -334,6 +395,8 @@ function Read-StrataModelCatalogFromSetup {
     $psi = [Diagnostics.ProcessStartInfo]::new()
     $psi.FileName = $python
     $psi.Arguments = '"' + $helper + '"'
+    if ($ComponentConfig) { $psi.Arguments += ' --component "' + $ComponentConfig + '"' }
+    if ($ProfileConfig) { $psi.Arguments += ' --profile "' + $ProfileConfig + '"' }
     $psi.WorkingDirectory = $root
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true

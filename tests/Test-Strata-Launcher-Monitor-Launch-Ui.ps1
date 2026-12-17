@@ -12,12 +12,14 @@ public static class StrataMonitorLaunchUiProbe {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr handle, StringBuilder text, int capacity);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr handle);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr handle, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", EntryPoint="SendMessageW", CharSet=CharSet.Unicode)] static extern IntPtr ReadText(IntPtr handle, uint message, IntPtr capacity, StringBuilder text);
+    public static int ChildCount;
     public static IntPtr[] VisibleWindows(string title, int processId) {
         var windows=new List<IntPtr>();
         EnumWindows((window,unused) => {
             uint owner; GetWindowThreadProcessId(window,out owner);
             if(processId != 0 && owner != processId) return true;
-            if(!IsWindowVisible(window)) return true;
+            if(processId == 0 && !IsWindowVisible(window)) return true;
             var text=new StringBuilder(256); GetWindowText(window,text,text.Capacity);
             if(text.ToString().Contains(title)) windows.Add(window);
             return true;
@@ -27,7 +29,8 @@ public static class StrataMonitorLaunchUiProbe {
     public static IntPtr Child(IntPtr parent, string textFragment) {
         IntPtr found=IntPtr.Zero;
         EnumChildWindows(parent,(child,unused) => {
-            var text=new StringBuilder(512); GetWindowText(child,text,text.Capacity);
+            ChildCount++;
+            var text=new StringBuilder(512); ReadText(child,0x000D,(IntPtr)text.Capacity,text);
             if(text.ToString().Contains(textFragment)) { found=child; return false; }
             return true;
         },IntPtr.Zero);
@@ -44,7 +47,7 @@ $powershell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershel
 $existing=@([StrataMonitorLaunchUiProbe]::VisibleWindows('Strata Monitor',0))
 $launcherProcess=Start-Process -FilePath $powershell -ArgumentList @(
     '-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',('"'+$launcher+'"'),'-ExpandAllSections'
-) -WorkingDirectory $launcherRoot -PassThru
+) -WorkingDirectory $launcherRoot -WindowStyle Hidden -PassThru
 $overlayPid=0
 try {
     $deadline=[DateTime]::UtcNow.AddSeconds(20)
@@ -53,10 +56,12 @@ try {
         Start-Sleep -Milliseconds 250
         $launcherProcess.Refresh()
         if($launcherProcess.HasExited){throw "Launcher exited before monitor button appeared: $($launcherProcess.ExitCode)"}
-        $window=@([StrataMonitorLaunchUiProbe]::VisibleWindows('Strata',$launcherProcess.Id) | Select-Object -First 1)
-        if($window.Count){$button=[StrataMonitorLaunchUiProbe]::Child($window[0],'悬浮监控')}
+        foreach ($window in [StrataMonitorLaunchUiProbe]::VisibleWindows('',$launcherProcess.Id)) {
+            $button=[StrataMonitorLaunchUiProbe]::Child($window,'悬浮监控')
+            if ($button -ne [IntPtr]::Zero) { break }
+        }
     }while($button -eq [IntPtr]::Zero -and [DateTime]::UtcNow -lt $deadline)
-    if($button -eq [IntPtr]::Zero){throw 'Launcher did not show the overlay button'}
+    if($button -eq [IntPtr]::Zero){throw "Launcher did not show the overlay button ($([StrataMonitorLaunchUiProbe]::ChildCount) controls inspected)"}
     [StrataMonitorLaunchUiProbe]::Click($button)
     $deadline=[DateTime]::UtcNow.AddSeconds(15)
     do {

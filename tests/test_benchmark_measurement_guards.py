@@ -12,7 +12,7 @@ from unittest.mock import patch
 from launcher.benchmark import official_tools
 from launcher.benchmark.report import assess_completion, build_summary
 from launcher.benchmark.workloads import CacheCase, PerformanceCase, run_cache_sequence, run_performance, run_stability
-from tools import needle_bench
+from launcher.benchmark.tools import needle_bench
 
 
 def _server(root: Path) -> SimpleNamespace:

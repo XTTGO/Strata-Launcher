@@ -138,6 +138,7 @@ class HtmlReportDetails(unittest.TestCase):
                 "logical_cpu_count": 48,
                 "installed_ram_bytes": 256 * 1024**3,
                 "strata_git_revision": "abcdef0123456789",
+                "strata_release": "v0.2.32",
                 "strata_engine_version": "0.1.41",
                 "gpus": [{"name": "RTX 3090", "memory_total_mib": 24576, "driver_version": "610.62"}],
             },
@@ -194,7 +195,8 @@ class HtmlReportDetails(unittest.TestCase):
         self.assertIn("AMD Ryzen Threadripper 3960X", page)
         self.assertIn("导出分享 PNG", page)
         self.assertIn("ClipboardItem", page)
-        self.assertIn("Strata</b> v0.1.41", page)
+        self.assertIn("Strata</b> v0.2.32", page)
+        self.assertIn("引擎</b> v0.1.41", page)
         self.assertIn("下载 PNG", page)
         self.assertIn("share-art", page)
         share_svg = render_share_svg(summary)
@@ -209,7 +211,8 @@ class HtmlReportDetails(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(cards), 5, "SVG should follow the webpage's separate white-card layout")
         svg_text = [n.text or "" for n in svg_root.findall(".//{http://www.w3.org/2000/svg}text")]
-        self.assertIn("Strata  v0.1.41", svg_text)
+        self.assertIn("Strata  v0.2.32", svg_text)
+        self.assertIn("引擎  v0.1.41", svg_text)
         self.assertNotIn("abcdef012345", " ".join(svg_text))
         self.assertIn("单请求 tok/s", share_svg)
         ns = {"svg": "http://www.w3.org/2000/svg"}
@@ -221,15 +224,16 @@ class HtmlReportDetails(unittest.TestCase):
         self.assertGreater(int(speed_range.attrib["font-size"]), int(prompt_detail.attrib["font-size"]))
         version_summary = {
             "manifest": {"request": {}},
-            "hardware": {"strata_engine_version": "0.1.41", "strata_git_revision": "abcdef0123456789"},
+            "hardware": {"strata_release": "v0.2.32", "strata_engine_version": "0.1.41", "strata_git_revision": "abcdef0123456789"},
             "models": {},
             "record_count": 0,
         }
         markdown = report._md_report(version_summary)
         full_report = report._html_report(version_summary)
-        self.assertIn("Strata 版本：0.1.41", markdown)
+        self.assertIn("Strata 版本：v0.2.32", markdown)
+        self.assertIn("Strata 引擎版本：0.1.41", markdown)
         self.assertIn("Strata commit：abcdef0123456789", markdown)
-        self.assertIn("Strata 版本：<code>0.1.41</code>", full_report)
+        self.assertIn("Strata 引擎版本：<code>0.1.41</code>", full_report)
         ET.fromstring(share_svg)
 
     def test_render_reports_creates_overview_and_share_svg(self):

@@ -88,7 +88,7 @@ $keyPath = Join-Path $workingDirectory 'data\lan-key.dpapi'
 $keyExisted = Test-Path -LiteralPath $keyPath
 $process = Start-Process -FilePath $powershell -ArgumentList @(
     '-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',('"' + $launcher + '"'),'-ExpandAllSections'
-) -WorkingDirectory $workingDirectory -PassThru
+) -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(18)
     do {

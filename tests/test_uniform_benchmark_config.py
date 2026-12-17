@@ -20,6 +20,22 @@ def _profile(path: Path, name: str, config: dict) -> ModelProfile:
 
 
 class UniformConfigTests(unittest.TestCase):
+    def test_inkling_uses_native_snapshot_and_never_injects_flash_flags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = {"exe": "component:strata-inkling", "arch": "inkling2_loop",
+                   "args": ["--native", "model.strata", "--max-context", "32768",
+                            "--draft", "off", "--vision", "vision.strata", "--vision-reader", "gpu"]}
+            profile = _profile(root / "strata-ink.json", "ink", cfg)
+            snap = snapshot_profile(profile, root, 8188, 1,
+                                    {"--max-context": "524288", "--rope-scaling": "yarn"},
+                                    uniform_phase="solo")
+            self.assertEqual(snap.config["args"], ["--native", "model.strata", "--max-context",
+                                                   "524288", "--draft", "off"])
+            self.assertEqual(snap.config["conversation_cache_gb"], 0)
+            self.assertEqual(snap.config["parallel"], 1)
+            self.assertIn("--vision", cfg["args"])
+
     def test_new_strata_user_args_cannot_override_benchmark_conditions(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
             root = Path(folder)

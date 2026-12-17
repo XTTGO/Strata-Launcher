@@ -29,7 +29,9 @@ if (-not $LauncherEnvironment.IsReady) {
 if ($CheckOnly) {
     [pscustomobject]@{
         ready = $true
-        root = $LauncherEnvironment.Root
+        root = $LauncherEnvironment.SourceRoot
+        runtime_root = $LauncherEnvironment.Root
+        component_engines = @($LauncherEnvironment.ModelConfigs | Where-Object EnginePath | Select-Object ModelName,EnginePath,EngineVersion)
         launcher = $LauncherEnvironment.LauncherDirectory
         launcher_version = $LauncherVersion
         strata_version = $LauncherEnvironment.StrataVersion
@@ -171,6 +173,7 @@ public static class StrataProcessTree {
 }
 
 $Root = $LauncherEnvironment.Root
+$SourceRoot = $LauncherEnvironment.SourceRoot
 $LauncherData = Join-Path $LauncherDir 'data'
 $CalibrationDetailsPath = Join-Path $LauncherData 'calibration-details.json'
 $SettingsBackupDir = Join-Path $LauncherDir 'backups\settings'
@@ -221,7 +224,20 @@ $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Js
 # (the server reads it) and the copy in memory (this window writes it back on save) before anything uses them.
 $EnginePathRepairs = @(Repair-StrataEngineConfigFiles -Root $Root)
 $cfg = Repair-StrataConfigEnginePath -Config $cfg -Root $Root
-$cfg.args = @(Get-StrataEffectiveArgs -Config $cfg)
+$modelProfile = $null
+$profileWarning = ''
+if (Test-Path -LiteralPath (Join-Path $Root 'strata_control\user_args.py')) {
+    try {
+        $modelProfile = Read-StrataModelCatalogFromSetup -LauncherDirectory $LauncherDir -ProfileConfig $ConfigPath
+        $profileWarning = [string]$modelProfile.warning
+    } catch { $profileWarning = $_.Exception.Message }
+}
+if ($modelProfile -and $null -ne $modelProfile.args) {
+    $cfg.args = [string[]]@($modelProfile.args)
+    $cfg | Add-Member -NotePropertyName user_args -NotePropertyValue ([string[]]@($modelProfile.user_args)) -Force
+} else {
+    $cfg.args = @(Get-StrataEffectiveArgs -Config $cfg)
+}
 $initialEngineArgs = [string[]]@($cfg.args)
 $isOwnPath = Test-StrataOwnPathConfig -Config $cfg
 $isDeepSeek = Test-StrataDeepSeekConfig -Config $cfg
@@ -305,16 +321,18 @@ function Test-ProcessDescendant([int]$ChildId, [int]$AncestorId) {
     return $false
 }
 function Get-StrataEnginePaths {
-    return @(Get-StrataEngineExecutablePaths -Root $Root)
+    return @(Get-StrataEngineExecutablePaths -Root $Root) + @($modelConfigs | Where-Object EnginePath | ForEach-Object EnginePath)
 }
 function Find-StrataServer([int]$Port) {
     Initialize-StrataProcessTree
     $script:StopLookupDetail = ''
     # The native model engine is the most reliable signal; walk the full parent chain because cmd may sit above Python.
-    # Strata runs two engines: the Qwen one (engine\strata.exe) and DeepSeek's own (engine-dsv41\strata-dsv41.exe).
     $enginePaths = @(Get-StrataEnginePaths)
     $byRoot = @{}
     $engineList = @([StrataProcessTree]::ProcessIdsByName('strata.exe')) + @([StrataProcessTree]::ProcessIdsByName('strata-dsv41.exe'))
+    foreach ($name in @($enginePaths | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)) {
+        if ($name -notin @('strata.exe','strata-dsv41.exe')) { $engineList += @([StrataProcessTree]::ProcessIdsByName($name)) }
+    }
     $diagnostics = [Collections.ArrayList]::new()
     foreach ($engineId in $engineList) {
         try {
@@ -331,7 +349,7 @@ function Find-StrataServer([int]$Port) {
                 [void]$diagnostics.Add("发现模型引擎 PID $engineId，但路径不是本安装：$actualEnginePath")
                 continue
             }
-            $pythonId=0; $pythonPath=''; $shellId=0; $cursor=$engineId; $chain=@($engineId)
+            $pythonId=0; $pythonPath=''; $cmdProcessId=0; $cursor=$engineId; $chain=@($engineId)
             for ($depth=0; $depth -lt 10; $depth++) {
                 $ancestorId=[StrataProcessTree]::ParentProcessId($cursor)
                 if ($ancestorId -le 0) { break }
@@ -343,16 +361,16 @@ function Find-StrataServer([int]$Port) {
                     $pythonPath=[StrataProcessTree]::FullProcessImageName($ancestorId)
                     if (-not $pythonPath) { $pythonPath=$ancestorName }
                 }
-                if ($ancestorName -ieq 'cmd.exe' -and -not $shellId) { $shellId=$ancestorId }
+                if ($ancestorName -ieq 'cmd.exe' -and -not $cmdProcessId) { $cmdProcessId=$ancestorId }
                 $cursor=$ancestorId
             }
-            $rootId=if ($shellId) {$shellId} else {$pythonId}
+            $rootId=if ($cmdProcessId) {$cmdProcessId} else {$pythonId}
             if (-not $rootId) {
                 [void]$diagnostics.Add("本安装的模型引擎 PID $engineId 已确认，但父链中没有找到 Python 服务或 cmd 控制台。")
                 continue
             }
             if (-not $byRoot.ContainsKey($rootId)) {
-                $byRoot[$rootId]=[pscustomobject]@{ ProcessId=$pythonId; StopId=$rootId; ShellId=$shellId; Executable=$(if($pythonPath){$pythonPath}else{$actualEnginePath}); EngineIds=[Collections.ArrayList]::new(); Model=''; Chain=[Collections.ArrayList]::new() }
+                $byRoot[$rootId]=[pscustomobject]@{ ProcessId=$pythonId; StopId=$rootId; ShellId=$cmdProcessId; Executable=$(if($pythonPath){$pythonPath}else{$actualEnginePath}); EngineIds=[Collections.ArrayList]::new(); Model=''; Chain=[Collections.ArrayList]::new() }
             }
             [void]$byRoot[$rootId].EngineIds.Add($engineId)
             foreach ($chainId in $chain) { if (-not $byRoot[$rootId].Chain.Contains($chainId)) { [void]$byRoot[$rootId].Chain.Add($chainId) } }
@@ -383,7 +401,7 @@ function Find-StrataServer([int]$Port) {
             $script:StopLookupDetail='启动器 PID 记录已过期，记录中的进程不存在或类型不匹配。'
         } catch { $script:StopLookupDetail="启动器 PID 记录无法读取：$($_.Exception.Message)" }
     }
-    if (-not $script:StopLookupDetail) { $script:StopLookupDetail="Strata API 有响应，但当前服务不是由新版启动器启动，且没有找到路径精确匹配本安装模型引擎（engine\strata.exe 或 engine-dsv41\strata-dsv41.exe）的进程树。请在原 Strata cmd 窗口按 Ctrl+C 关闭这一次；以后由启动器启动的服务会记录 PID。" }
+    if (-not $script:StopLookupDetail) { $script:StopLookupDetail="Strata API 有响应，但当前服务不是由新版启动器启动，且没有找到路径精确匹配本安装模型引擎（包括专用引擎组件）的进程树。请在原 Strata cmd 窗口按 Ctrl+C 关闭这一次；以后由启动器启动的服务会记录 PID。" }
     return $null
 }
 function Add-Row([System.Windows.Forms.TableLayoutPanel]$Table, [int]$Row, [string]$Label, [System.Windows.Forms.Control]$Control, [string]$Hint = '') {
@@ -439,7 +457,7 @@ function Context-Summary([long]$Value) {
         $scale=([double]$Value / 65536.0).ToString('0.###',[Globalization.CultureInfo]::InvariantCulture)
         return "$(($Value / 1024))K 上下文，YaRN ${scale}x（本机未验收）"
     }
-    if ($Value -le 262144) { return "$(($Value / 1024))K 原生上下文" }
+    if ($isOwnPath -or $Value -le 262144) { return "$(($Value / 1024))K 原生上下文" }
     $scale=([double]$Value / 262144.0).ToString('0.###',[Globalization.CultureInfo]::InvariantCulture)
     return "$(($Value / 1024))K 实验上下文，YaRN ${scale}x"
 }
@@ -497,7 +515,7 @@ $hero = [Windows.Forms.TableLayoutPanel]::new(); $hero.Tag='hero'; $hero.Dock='F
 $heroBrand = [Windows.Forms.TableLayoutPanel]::new(); $heroBrand.Tag='hero'; $heroBrand.Dock='Fill'; $heroBrand.ColumnCount=1; $heroBrand.RowCount=2
 [void]$heroBrand.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute',48)); [void]$heroBrand.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent',100))
 $heroTitle = [Windows.Forms.Label]::new(); $heroTitle.Text='STRATA CONTROL CENTER'; $heroTitle.Tag='hero-text'; $heroTitle.AutoSize=$true; $heroTitle.Font=[Drawing.Font]::new('Segoe UI Semibold',21,[Drawing.FontStyle]::Bold); $heroTitle.Margin=[Windows.Forms.Padding]::new(0)
-$engineLabel = if ($isDeepSeek -and $LauncherEnvironment.DeepSeekEngineVersion) { "DeepSeek 引擎 $($LauncherEnvironment.DeepSeekEngineVersion)" } else { "引擎 $($LauncherEnvironment.EngineVersion)" }
+$engineLabel = if ($selectedConfig.EnginePath) { "$([IO.Path]::GetFileNameWithoutExtension($selectedConfig.EnginePath)) $($selectedConfig.EngineVersion)" } elseif ($isDeepSeek -and $LauncherEnvironment.DeepSeekEngineVersion) { "DeepSeek 引擎 $($LauncherEnvironment.DeepSeekEngineVersion)" } else { "引擎 $($LauncherEnvironment.EngineVersion)" }
 $heroSubtitle = [Windows.Forms.Label]::new(); $heroSubtitle.Text="Strata $($LauncherEnvironment.StrataVersion)  ·  $engineLabel  ·  启动器 v$LauncherVersion"; $heroSubtitle.Tag='hero-muted'; $heroSubtitle.AutoSize=$true; $heroSubtitle.Font=[Drawing.Font]::new('Segoe UI',9); $heroSubtitle.Margin=[Windows.Forms.Padding]::new(2,0,0,0)
 [void]$heroBrand.Controls.Add($heroTitle,0,0); [void]$heroBrand.Controls.Add($heroSubtitle,0,1)
 $heroState = [Windows.Forms.Label]::new(); $heroState.Text=('●  CURRENT MODEL' + "`r`n" + [string]$selectedConfig.Label); $heroState.Tag='hero-text'; $heroState.Dock='Fill'; $heroState.TextAlign='MiddleLeft'; $heroState.AutoEllipsis=$true; $heroState.Padding=[Windows.Forms.Padding]::new(14,5,8,5); $heroState.BackColor=$theme.HeroSurface; $heroState.Font=[Drawing.Font]::new('Segoe UI Semibold',9,[Drawing.FontStyle]::Bold)
@@ -520,7 +538,19 @@ $script:ContextItems=@(
     '786432（768K，YaRN 3x，高级实验）',
     '1048576（1M，YaRN 4x，高级实验）'
 )
-if ($isOwnPath) { $script:ContextItems=@($script:ContextItems | Where-Object { (Context-Value $_) -le 262144 }) }
+if ($isOwnPath) {
+    $nativeLimit = Get-StrataNativeContextLimit $cfg.arch
+    $nativeSizes = @(8192,32768,65536,131072,262144)
+    if ($cfg.arch -eq 'hy4-flash') { $nativeSizes = @(8192,16384,32768,65536,131072) }
+    if ($cfg.arch -like 'inkling2*') { $nativeSizes += @(393216,524288,1048576) }
+    if ($cfg.arch -eq 'qwen4exp_q4_lite') {
+        $nativeSizes += 524288
+        if ($modelProfile.contexts) { $nativeSizes = @($modelProfile.contexts) }
+        elseif ($cfg.args -notcontains '--max-ctx') { $nativeSizes += 1048576 }
+        $nativeLimit = [long]($nativeSizes | Measure-Object -Maximum).Maximum
+    }
+    $script:ContextItems = @($nativeSizes | Where-Object { $_ -le $nativeLimit } | ForEach-Object { "$_（$($_ / 1024)K）" })
+}
 if ($isDeepSeek) {
     # The GGUF metadata says 64K native, YaRN x16 up to 1M; the official setup only checks 8192, so every
     # larger value is offered as unverified. The engine accepts it; the KV cache grows with it.
@@ -550,34 +580,57 @@ $modelPanel=[Windows.Forms.FlowLayoutPanel]::new(); $modelPanel.FlowDirection='L
 [void]$modelPanel.Controls.Add($modelSelector); [void]$modelPanel.Controls.Add($modelSwitch)
 Add-Row $layout $row '当前模型' $modelPanel
 $layout.SetColumnSpan($modelPanel,2)
-$generationFamily=if($isDeepSeek){'deepseek41'}elseif($isOwnPath){'qwen35moe'}else{'qwen4exp'}
+$generationFamily=if($isDeepSeek){'deepseek41'}elseif($isOwnPath){[string]$cfg.arch}else{'qwen4exp'}
 $initialPresetName=if(Test-StrataGenerationOverrides -Config $cfg -Shared $shared){'自定义'}else{'官方默认'}
 $preset = Make-Combo @('官方默认','快速直答','日常通用','Agent / 深度思考','自定义') $initialPresetName; Add-Row $layout $row '使用预设' $preset '官方默认会清除旧采样覆盖；其余档位按当前模型家族的模型卡设置'
 Add-Section 'generation' 'GENERATION' '生成质量、随机性与重复控制'
-$initialEffort=if ($shared.reasoning_effort) {[string]$shared.reasoning_effort} elseif ($cfg.reasoning_effort) {[string]$cfg.reasoning_effort} else {'high'}
-$effort = Make-Combo @('high','medium','low','none') $initialEffort; Add-Row $layout $row '默认思考强度' $effort $(if($isDeepSeek){'配置默认值仅支持这四项；API 请求可单独指定 max 或 1–100'}else{'Qwen 配置默认值；API 请求可覆盖'})
-$initialCard=Get-StrataModelCardSampling -Family $generationFamily -Thinking ($initialEffort -ne 'none')
+$effortItems = @(Get-StrataEffortItems $generationFamily)
+$defaultEffort = Get-StrataDefaultEffort $cfg $modelProfile
+if ($defaultEffort -notin $effortItems) { $defaultEffort = 'low' }
+$initialEffort=if ($shared.reasoning_effort) {[string]$shared.reasoning_effort} elseif ($cfg.reasoning_effort) {[string]$cfg.reasoning_effort} else {$defaultEffort}
+if ($initialEffort -in @('off','disabled','false','no_think')) { $initialEffort='none' }
+if ($generationFamily -eq 'qwen4exp_q4_lite' -and $initialEffort -eq 'max') { $initialEffort='xhigh' }
+if ($generationFamily -eq 'hy4flash' -and $initialEffort -eq 'xhigh') { $initialEffort='max' }
+if ($initialEffort -notin $effortItems) { $effortItems += $initialEffort }
+$effortHint = switch ($generationFamily) {
+    'hy4flash' { '模板将 low 和 medium 映射到 high，max 使用最高档' }
+    'inkling2_loop' { '默认 low，none 仍可能生成内部思考内容' }
+    'ling32' { '沿用当前配置的 thinking 开关，允许覆盖到 max' }
+    'qwen4exp_q4_lite' { '优先使用共享设置和 reasoning_effort，再读取模型的 effort / thinking' }
+    default { '未设置时沿用模型默认值，API 请求可覆盖' }
+}
+$effort = Make-Combo $effortItems $initialEffort; Add-Row $layout $row '默认思考强度' $effort $effortHint
+$officialValues = Get-StrataOfficialValues $generationFamily $defaultEffort ([bool]$modelProfile.greedy)
+$hasSampling = $false
+foreach ($key in @('temperature','top_p','top_k','min_p','presence_penalty','frequency_penalty','repetition_penalty','repeat_penalty')) {
+    if ($null -ne $shared.$key -or $null -ne $cfg.sampling.$key) { $hasSampling=$true; break }
+}
+$initialCard = Get-StrataOfficialValues $generationFamily $initialEffort ($modelProfile.greedy -and -not $hasSampling)
+$configTemp = if ($null -ne $shared.temperature) { $shared.temperature } else { $cfg.sampling.temperature }
+if ($null -ne $configTemp -and $configTemp -eq 0) { $initialCard.presence_penalty=0 }
 $temp = Make-Num ([string]$(if ($null -ne $shared.temperature) {$shared.temperature} elseif ($null -ne $cfg.sampling.temperature) {$cfg.sampling.temperature} else {$initialCard.temperature})) 0 2 0.05; Add-Row $layout $row 'Temperature' $temp '随机性；低值更稳定'
-$topP = Make-Num ([string]$(if ($null -ne $shared.top_p) {$shared.top_p} elseif ($null -ne $cfg.sampling.top_p) {$cfg.sampling.top_p} else {$initialCard.top_p})) 0.01 1 0.01; Add-Row $layout $row 'Top-p' $topP '候选概率累计阈值'
-$topK = Make-Num ([string]$(if ($null -ne $shared.top_k) {$shared.top_k} elseif ($null -ne $cfg.sampling.top_k) {$cfg.sampling.top_k} elseif($isDeepSeek){64}else{$initialCard.top_k})) 1 64 1; Add-Row $layout $row 'Top-k' $topK $(if($isDeepSeek){'DeepSeek 模型卡不指定此值；服务模式未覆盖时引擎使用 64'}else{'候选 token 数量；Qwen 模型卡为 20'})
-$minP = Make-Num ([string]$cfg.sampling.min_p) 0 1 0.01; Add-Row $layout $row 'Min-p' $minP '低概率候选过滤；0 表示关闭'
+$topP = Make-Num ([string]$(if ($null -ne $shared.top_p) {$shared.top_p} elseif ($null -ne $cfg.sampling.top_p) {$cfg.sampling.top_p} else {$initialCard.top_p})) 0.0001 1 0.01; $topP.DecimalPlaces=4; Add-Row $layout $row 'Top-p' $topP '候选概率累计阈值'
+$topK = Make-Num ([string]$(if ($null -ne $shared.top_k) {$shared.top_k} elseif ($null -ne $cfg.sampling.top_k) {$cfg.sampling.top_k} else {$initialCard.top_k})) 1 64 1; Add-Row $layout $row 'Top-k' $topK '范围 1–64，预设未指定时使用引擎默认值'
+$minP = Make-Num ([string]$cfg.sampling.min_p) 0 1 0.01
+if ($generationFamily -ne 'ling32') { Add-Row $layout $row 'Min-p' $minP '低概率候选过滤，0 表示关闭' }
+$canUsePenalties = -not $isDeepSeek -and $generationFamily -ne 'ling32'
 $presenceFallback=if($initialCard.Contains('presence_penalty')){$initialCard.presence_penalty}else{0}
-$presence = Make-Num ([string]$(if($null -ne $cfg.sampling.presence_penalty){$cfg.sampling.presence_penalty}else{$presenceFallback})) 0 2 0.1; if(-not $isDeepSeek){Add-Row $layout $row 'Presence penalty' $presence '降低重复话题倾向'}
-$repeat = Make-Num ([string](Get-StrataSamplingValue -Sampling $cfg.sampling -Name 'repetition_penalty' -Alias 'repeat_penalty' -Fallback 1)) 0.5 2 0.05; if(-not $isDeepSeek){Add-Row $layout $row 'Repetition penalty' $repeat '重复 token 惩罚；1 表示关闭'}
-$freq = Make-Num ([string]$cfg.sampling.frequency_penalty) 0 2 0.1; if(-not $isDeepSeek){Add-Row $layout $row 'Frequency penalty' $freq '按出现频次惩罚重复'}
-$lastN = Make-Num ([string](Get-StrataSamplingValue -Sampling $cfg.sampling -Name 'penalty_last_n' -Alias 'repeat_last_n' -Fallback 64)) 0 4096 1; if(-not $isDeepSeek){Add-Row $layout $row '惩罚回看 token 数' $lastN 'penalty_last_n；0 表示关闭'}
-$seedText = [Windows.Forms.TextBox]::new(); $seedText.Text=if ($null -ne $shared.seed) {[string]$shared.seed} elseif ($null -ne $cfg.sampling.seed) {[string]$cfg.sampling.seed} else {''}; Add-Row $layout $row '随机种子' $seedText '留空表示每次随机'
-$maxOut = Make-Num ([string]$(if ($shared.max_tokens) {$shared.max_tokens} else {'0'})) 0 131072 128; Add-Row $layout $row 'API 默认最大输出' $maxOut '0 表示不设置服务端默认值'
+$presence = Make-Num ([string]$(if($null -ne $cfg.sampling.presence_penalty){$cfg.sampling.presence_penalty}else{$presenceFallback})) 0 2 0.1; if($canUsePenalties){Add-Row $layout $row 'Presence penalty' $presence '降低重复话题倾向'}
+$repeat = Make-Num ([string](Get-StrataSamplingValue -Sampling $cfg.sampling -Name 'repetition_penalty' -Alias 'repeat_penalty' -Fallback 1)) 0.5 2 0.05; if($canUsePenalties){Add-Row $layout $row 'Repetition penalty' $repeat '重复 token 惩罚；1 表示关闭'}
+$freq = Make-Num ([string]$cfg.sampling.frequency_penalty) 0 2 0.1; if($canUsePenalties){Add-Row $layout $row 'Frequency penalty' $freq '按出现频次惩罚重复'}
+$lastN = Make-Num ([string](Get-StrataSamplingValue -Sampling $cfg.sampling -Name 'penalty_last_n' -Alias 'repeat_last_n' -Fallback 64)) 0 4096 1; if($canUsePenalties){Add-Row $layout $row '惩罚回看 token 数' $lastN 'penalty_last_n；0 表示关闭'}
+$seedText = [Windows.Forms.TextBox]::new(); $seedText.Text=if ($null -ne $shared.seed) {[string]$shared.seed} elseif ($null -ne $cfg.sampling.seed) {[string]$cfg.sampling.seed} else {''}; Add-Row $layout $row '随机种子' $seedText '正整数，留空表示每次随机'
+$maxOut = Make-Num ([string]$(if ($shared.max_tokens) {$shared.max_tokens} else {'0'})) 0 1048576 128; Add-Row $layout $row 'API 默认最大输出' $maxOut '0 表示不设置服务端默认值'
 $budgetSource=if($null -ne $shared.PSObject.Properties['reasoning_budget_tokens']){$shared.reasoning_budget_tokens}elseif($null -ne $cfg.PSObject.Properties['reasoning_budget_tokens']){$cfg.reasoning_budget_tokens}else{$null}
 $budgetModeName=if($null -eq $budgetSource){'官方默认'}elseif([int]$budgetSource -eq 0){'不限制（0）'}else{'自定义上限'}
 $reasonBudgetMode=Make-Combo @('官方默认','不限制（0）','自定义上限') $budgetModeName; Add-Row $layout $row '思考预算方式' $reasonBudgetMode $(if($isDeepSeek){'官方默认：DeepSeek 服务端使用默认预算；0：显式取消固定预算'}else{'官方默认：由服务端决定；0：显式取消固定预算'})
-$reasonBudget = Make-Num ([string]$(if($null -ne $budgetSource -and [int]$budgetSource -gt 0){$budgetSource}else{'0'})) 0 131072 256; $reasonBudget.Enabled=($budgetModeName -eq '自定义上限'); Add-Row $layout $row '思考 token 上限' $reasonBudget '选择“自定义上限”时填写大于 0 的值'
+$reasonBudget = Make-Num ([string]$(if($null -ne $budgetSource -and [int]$budgetSource -gt 0){$budgetSource}else{'0'})) 0 1048576 256; $reasonBudget.Enabled=($budgetModeName -eq '自定义上限'); Add-Row $layout $row '思考 token 上限' $reasonBudget '选择“自定义上限”时填写大于 0 的值'
 $reasonBudgetMode.Add_SelectedIndexChanged({$reasonBudget.Enabled=([string]$reasonBudgetMode.SelectedItem -eq '自定义上限')})
 Add-Section 'runtime' 'RUNTIME & MEMORY' '上下文、显存与服务运行参数'
 $initialContext=Get-StrataInitialContext -Config $cfg
 $initialContextItem=Context-Item $initialContext
 if ($script:ContextItems -notcontains $initialContextItem) { $script:ContextItems += $initialContextItem }
-$ctx = Make-Combo $script:ContextItems $initialContextItem; Add-Row $layout $row '上下文长度' $ctx $(if($isDeepSeek){'官方默认 8192；模型原生 64K，元数据支持 YaRN ×16 到 1M；超过 256K 的长提示仍缺充分验证，且会增加内存占用'}elseif($isOwnPath){'Qwen3.6 原生上限 256K，不使用 YaRN'}else{'超过 256K 自动使用 YaRN；更长会降低速度并增加内存占用'})
+$ctx = Make-Combo $script:ContextItems $initialContextItem; Add-Row $layout $row '上下文长度' $ctx $(if($isDeepSeek){'官方默认 8192；模型原生 64K，元数据支持 YaRN ×16 到 1M；超过 256K 的长提示仍缺充分验证，且会增加内存占用'}elseif($isOwnPath){"仅调整上下文长度，不添加 YaRN 参数。上限 $($nativeLimit / 1024)K"} else{'超过 256K 自动使用 YaRN；更长会降低速度并增加内存占用'})
 if ($isDeepSeek) {
     $dsPresetItems = @('自动（官方默认）','热专家优先（LFU）','省内存（关闭 RAM 缓存）','自定义')
     $dsPreset = Make-Combo $dsPresetItems '自动（官方默认）'; Add-Row $layout $row '专家缓存预设' $dsPreset '官方默认交给 DeepSeek 引擎自动选择容量；LFU 只改变淘汰策略，不固定缓存大小。'
@@ -600,24 +653,91 @@ if ($isDeepSeek) {
     $dsPrefill = Make-Num ([string]$deepSeekSettings.PrefillChunk) 0 65536 256; Add-Row $layout $row '预填充分块' $dsPrefill '引擎的 --prefill-chunk；0 = 引擎自动；越大越省读盘次数，越占显存缓冲'
     $dsDblock = Make-Num ([string]$deepSeekSettings.DsparkBlock) 0 16 1; Add-Row $layout $row 'DSpark 草稿块' $dsDblock '0 = 包内默认；官方调优会试 3（草稿更短、命中更高）；范围 0–16'
     Connect-StrataDeepSeekPresetControls -Selector $dsPreset -Controls ([ordered]@{ Ssd = $dsSsd; Policy = $dsPolicy })
+} elseif ($isOwnPath) {
+    # Native engines do not take Flash-Next's resident cache / reserve / worker flags.
+    $nativeKvChoices = @()
+    $nativeKvCurrent = [string](Arg-Value $cfg.args '--kv' '自动')
+    if ($nativeKvCurrent -eq 'auto') { $nativeKvCurrent='自动' }
+    switch ($cfg.arch) {
+        'qwen35moe' { $nativeKvChoices = @('自动','fp32','fp16','fp8','fp4') }
+        'qwen4exp_q4_lite' {
+            if ($modelProfile.kv) { $nativeKvChoices = @('自动') + @($modelProfile.kv) }
+        }
+        'hy4-flash' {
+            if ($cfg.backend -ne 'metal') { $nativeKvChoices = @('int8','fp16') }
+            $nativeKvCurrent = if ($cfg.env.STRATA_HY4_FLASH_KV -eq 'q8_0') { 'int8' }
+                elseif ($cfg.env.STRATA_HY4_FLASH_KV -eq 'f16') { 'fp16' }
+                elseif ($cfg.kv) { [string]$cfg.kv } else { 'fp16' }
+        }
+        { $_ -like 'inkling2*' } {
+            $nativeKvChoices = @('自动','fp16','fp8')
+            $nativeBackend = [string]$cfg.backend
+            if (-not $nativeBackend -and $selectedConfig.EnginePath -match '(?i)-(hip|sycl|metal|cuda)(?:-|[\\/])') { $nativeBackend = $Matches[1] }
+            if ($nativeBackend -notin @('hip','sycl','metal')) { $nativeKvChoices += @('k8v8','k8v4') }
+        }
+    }
+    $nativeKv = $null
+    if ($nativeKvChoices.Count) {
+        if ($nativeKvChoices -notcontains $nativeKvCurrent) { $nativeKvChoices += $nativeKvCurrent }
+        $nativeKv = Make-Combo $nativeKvChoices $nativeKvCurrent
+        $kvHint = if ($cfg.arch -eq 'hy4-flash') { '同步 Hy4 GGUF 配置和引擎环境中的 KV 格式' }
+            elseif ($cfg.arch -eq 'qwen35moe') { '自动沿用引擎默认的 fp32，选择其他格式会写入 --kv' }
+            else { '自动交给当前引擎选择，修改后请留意显存占用' }
+        Add-Row $layout $row 'KV cache 格式' $nativeKv $kvHint
+    }
+    $nativeDetails = @()
+    foreach ($entry in @(
+        @('--expert-vram','专家显存 GiB'), @('--vram-experts-gb','专家显存'), @('--ram-experts-gb','专家内存'),
+        @('--tier','分层'), @('--vram-budget-gib','显存预算 GiB'), @('--ram-budget-gib','内存预算 GiB'),
+        @('--prefill','预填充'), @('--chunk','分块'), @('--kv-offload','KV 卸载'), @('--vision-device','视觉设备')
+    )) {
+        $value = Arg-Value $cfg.args $entry[0] ''
+        if ($value -and -not $value.StartsWith('--')) { $nativeDetails += "$($entry[1]) $value" }
+    }
+    $draftMode = if ($cfg.arch -eq 'ling32' -and $cfg.ling32_mtp) { "MTP $($cfg.ling32_mtp_mode)" }
+        elseif ($cfg.args -contains '--draft') { Arg-Value $cfg.args '--draft' '默认' }
+        elseif ($cfg.drafting) { $cfg.drafting }
+        elseif ($cfg.args -contains '--mtp') { 'MTP' } else { '默认' }
+    $nativeInfo=[Windows.Forms.Label]::new()
+    $nativeInfo.Text = "草稿 $draftMode"
+    if ($cfg.arch -eq 'qwen35moe' -and $modelProfile.greedy) { $nativeInfo.Text += ' · 默认贪心解码' }
+    $nativeInfo.AutoSize=$true
+    $nativeHint = if ($nativeDetails.Count) { $nativeDetails -join ' · ' } else { '沿用官方安装时的资源分配' }
+    Add-Row $layout $row '引擎配置（只读）' $nativeInfo $nativeHint
 } else {
-    $kv = Make-Combo @('fp16','int8','q4_0','k8v4') ([string](Arg-Value $cfg.args '--kv' 'fp16')); Add-Row $layout $row 'KV cache 格式' $kv 'fp16 = 引擎默认；量化格式更省显存，但可能影响速度或质量'
+    $flashKvCurrent = [string](Arg-Value $cfg.args '--kv' 'fp16')
+    $flashKvOptions = @('fp16','int8','q4_0','k8v4')
+    if ($flashKvOptions -notcontains $flashKvCurrent) { $flashKvOptions += $flashKvCurrent }
+    $kv = Make-Combo $flashKvOptions $flashKvCurrent; Add-Row $layout $row 'KV cache 格式' $kv 'fp16 = 引擎默认；量化格式更省显存，但可能影响速度或质量'
     $kvResidentCurrent=[string](Arg-Value $cfg.args '--kv-resident' '')
     $kvResidentChoice=Get-StrataQwenKvResidentChoice -CurrentValue $kvResidentCurrent
     $kvResident = Make-Combo (Get-StrataQwenKvResidentItems -CurrentValue $kvResidentCurrent) $kvResidentChoice; Add-Row $layout $row '驻留 KV token' $kvResident '关闭 = 引擎默认、全部 KV 留在显存；启用时引擎最少驻留 20480 token'
     $reserve = Make-Num ([string](Arg-Value $cfg.args '--vram-reserve-mib' '0')) 0 32768 128; Add-Row $layout $row '保留显存 MiB' $reserve '0 = 引擎默认；自定义值为桌面/视觉留出显存'
     $poolWorkers = Make-Num ([string](Arg-Value $cfg.args '--pool-workers' '0')) 0 128 1; Add-Row $layout $row 'CPU 线程数' $poolWorkers '引擎的专家池 worker 数；0 = 自动（物理核心 − 1，上限 32）；超过核心数可能更慢'
-    if ($isOwnPath) {
-        $kv.Enabled=$false; $kvResident.Enabled=$false; $reserve.Enabled=$false
-        $expertVram=[string](Arg-Value $cfg.args '--expert-vram' '自动'); if($expertVram -ne '自动'){$expertVram+=' GiB'}
-        $nativeInfo=[Windows.Forms.Label]::new(); $nativeInfo.Text="MTP $(Arg-Value $cfg.args '--mtp' '默认') · Prefill $(Arg-Value $cfg.args '--prefill' '默认') · Expert VRAM $expertVram"; $nativeInfo.AutoSize=$true
-        Add-Row $layout $row '独立引擎参数' $nativeInfo '这些参数由官方 setup 管理；启动器保存时原样保留。'
-    }
 }
-$parallelHint=if($isDeepSeek){'DeepSeek 引擎暂不支持并发请求；官方会忽略 --parallel'}else{'并发会增加显存和内存占用；实际槽位数可由引擎下调'}
+$parallelHint='并发会增加显存和内存占用，实际槽位数由引擎决定'
 $parallelCurrent=[string]$(if ($cfg.parallel) {$cfg.parallel} else {'1'})
-$parallel = Make-Combo (Get-StrataQwenParallelItems -CurrentValue $parallelCurrent) $parallelCurrent; Add-Row $layout $row '并行请求数' $parallel $parallelHint
-if ($isDeepSeek) { $parallel.Enabled=$false; $parallel.SelectedItem='1' }
+$parallelFlag = ''
+$parallelChoices = @(Get-StrataQwenParallelItems -CurrentValue $parallelCurrent)
+if ($isDeepSeek -or $cfg.arch -in @('hy4flash','hy4-flash','ling32')) {
+    $parallelChoices = @('1')
+    $parallelHint = '该运行方式未提供可编辑的并发槽位，保留原配置'
+} elseif ($cfg.arch -like 'inkling2*') {
+    $parallelChoices = @(1..64 | ForEach-Object { [string]$_ })
+    if ($cfg.args -contains '--parallel') { $parallelFlag = '--parallel' }
+} elseif ($cfg.arch -eq 'qwen4exp_q4_lite') {
+    $parallelChoices = @('1')
+    if ($modelProfile.parallel) { $parallelChoices = @($modelProfile.parallel | ForEach-Object { [string]$_ }) }
+    foreach ($flag in @('--parallel','--batch','--slots')) {
+        if ($cfg.args -contains $flag) { $parallelFlag=$flag; break }
+    }
+    if ($parallelChoices.Count -eq 1) { $parallelHint='当前引擎或 Loop 设置未开放并发，保留原配置' }
+}
+if ($parallelFlag) { $parallelCurrent = [string](Arg-Value $cfg.args $parallelFlag $parallelCurrent) }
+$parallelEditable = ($parallelChoices.Count -gt 1)
+if ($parallelChoices -notcontains $parallelCurrent) { $parallelChoices += $parallelCurrent }
+$parallel = Make-Combo $parallelChoices $parallelCurrent; Add-Row $layout $row '并行请求数' $parallel $parallelHint
+$parallel.Enabled = $parallelEditable
 Add-Section 'gpu_placement' 'GPU PLACEMENT · NVIDIA' $(if($isDeepSeek){'选择参与 DeepSeek 推理的显卡；引擎自行安排专家分层'}else{'为当前模型指定 Main / Helper / Off；多卡按模型层分工'})
 $gpuPlacementCards=@(Get-StrataNvidiaPlacementCards)
 $gpuPlacementBuild=$null
@@ -626,6 +746,7 @@ try {
     if (Test-Path -LiteralPath $buildPath -PathType Leaf) { $gpuPlacementBuild=Get-Content -LiteralPath $buildPath -Raw -Encoding UTF8 | ConvertFrom-Json }
 } catch { $gpuPlacementBuild=$null }
 $canEditGpuPlacement=Test-StrataCudaPlacementBuild -Build $gpuPlacementBuild -Cards $gpuPlacementCards
+if ($isOwnPath -and $cfg.arch -ne 'qwen35moe') { $canEditGpuPlacement=$false }
 if ($isDeepSeek) {
     $deepSeekInitialCards=@()
     if ($null -ne $cfg.gpu) { $deepSeekInitialCards=@($cfg.gpu | ForEach-Object { [int]$_ }) }
@@ -687,7 +808,6 @@ if ($isDeepSeek) {
     }
     $gpuPlacementEdit.Add_CheckedChanged({foreach($selector in $gpuPlacementSelectors.Values){$selector.Enabled=($gpuPlacementEdit.Checked -and [bool]$selector.Tag)}})
 }
-Add-Section 'engine_speed' 'ENGINE SPEED · 0.2.7' '使用官方新版引擎的速度开关；默认状态交给引擎选择，只在更改开关时写入对应环境变量。'
 $speedBackend = ''
 if ($gpuPlacementBuild) {
     if ($gpuPlacementBuild.cuda) { $speedBackend = 'cuda' }
@@ -703,6 +823,9 @@ if ($speedBackend -eq 'hip') {
     } catch { }
 }
 $speedSwitchIds = @(Get-StrataApplicableSpeedSwitches -Config $cfg -Backend $speedBackend -Gpus $speedGpus)
+if ($speedSwitchIds.Count) {
+    Add-Section 'engine_speed' 'ENGINE SPEED' '仅显示当前引擎与显卡可用的速度选项，未改动的开关沿用现有配置。'
+}
 $speedSwitchControls = @{}
 $speedSwitchInitial = @{}
 $speedEngineVersion = if ($isDeepSeek) { [string]$script:DsConfiguredEngineVersion } else { [string]$LauncherEnvironment.EngineVersion }
@@ -732,7 +855,7 @@ foreach ($speedId in $speedSwitchIds) {
     Add-Row $layout $row '速度选项' $control $hint
 }
 Add-Section 'network' 'NETWORK & ACCESS' '端口、局域网与启动选项'
-$port = Make-Num ([string]$cfg.port) 1024 65535 1; Add-Row $layout $row '服务端口' $port '默认 8080；监听范围由下方局域网开关决定'
+$port = Make-Num ([string]$(if($cfg.port){$cfg.port}else{8080})) 1024 65535 1; Add-Row $layout $row '服务端口' $port '默认 8080；监听范围由下方局域网开关决定'
 $lanAccess = [Windows.Forms.CheckBox]::new(); $lanAccess.Text='LAN access：允许局域网设备访问'; $lanAccess.Checked=(Get-StrataLanMode $LanModePath)
 Add-Row $layout $row '局域网访问' $lanAccess '默认关闭；下次由启动器启动时生效，必须使用 API key。不要做公网端口转发。'
 $lanKeyCopy=[Windows.Forms.Button]::new(); $lanKeyCopy.Text='Copy API key · 复制密钥'; $lanKeyCopy.Width=210; $lanKeyCopy.Height=29; $lanKeyCopy.Enabled=$lanAccess.Checked
@@ -780,9 +903,9 @@ if ($isDeepSeek) {
     $vision.Enabled = [bool]$deepSeekVisionStatus.Available
     $visionHint = if ($deepSeekVisionStatus.Available) { 'DeepSeek 使用引擎内置视觉塔；保存为 --vision on/off，不使用 Qwen 的独立视觉程序。' } else { [string]$deepSeekVisionStatus.Reason }
 } else {
-    $vision.Checked = ($null -ne $cfg.vision)
+    $vision.Checked = ([bool]$cfg.vision -or ($isOwnPath -and ($cfg.args -contains '--vision' -or $cfg.args -contains '--vision-shard')))
     $vision.Enabled = -not $isOwnPath
-    $visionHint = '首次启用时查找已安装的视觉组件；关闭时保留视觉配置供以后恢复'
+    $visionHint = if ($isOwnPath) { '显示当前模型的视觉配置，视觉文件和设备选择沿用官方安装设置' } else { '首次启用时查找已安装的视觉组件，关闭时保留视觉配置' }
 }
 Add-Row $layout $row '视觉' $vision $visionHint
 $sharedDefaults = [Windows.Forms.CheckBox]::new(); $sharedDefaults.Text='保存为外部 API 客户端默认值'; $sharedDefaults.Checked=$true; Add-Row $layout $row 'API 默认参数' $sharedDefaults '请求未显式传参时生效；Agent 自己传的参数优先'
@@ -851,9 +974,9 @@ function Refresh-CalibrationPanel {
         return
     }
     if ($isOwnPath) {
-        $calibrationGroup.Text='Qwen3.6 独立引擎'
+        $calibrationGroup.Text=[string]$selectedConfig.Label
         $calibrationState.Text='不适用 Flash-Next 性能校准'
-        $calibrationDetails.Text='MTP、Prefill 和专家显存由官方 setup 配置；启动器会保留这些参数。'
+        $calibrationDetails.Text='草稿、视觉和专家显存由官方 setup 配置；启动器会保留这些参数。'
         return
     }
     $contextValue=Context-Value $ctx.SelectedItem
@@ -880,9 +1003,11 @@ $usageControls=@{
     effort=$effort; temperature=$temp; top_p=$topP; top_k=$topK; min_p=$minP
     presence_penalty=$presence; repetition_penalty=$repeat; frequency_penalty=$freq
     penalty_last_n=$lastN; seed=$seedText; max_tokens=$maxOut; reasoning_budget_tokens=$reasonBudget
-    budget_mode=$reasonBudgetMode
+    budget_mode=$reasonBudgetMode; official_values=$officialValues
 }
 Connect-StrataUsagePresetControls -Selector $preset -Controls $usageControls -Family $generationFamily
+$initialGenerationState = Get-StrataGenerationState $usageControls $preset $sharedDefaults
+$script:generationSaved = $false
 $modelSwitch.Add_Click({
     try {
         $picked=$modelConfigs | Where-Object { $_.Label -eq [string]$modelSelector.SelectedItem } | Select-Object -First 1
@@ -908,6 +1033,10 @@ $save = [Windows.Forms.Button]::new(); $save.Tag='button:Secondary'; $save.Text=
 $stop = [Windows.Forms.Button]::new(); $stop.Tag='button:Danger'; $stop.Text='停止 Strata'; $stop.Width=130
 $buttons.Controls.Add($start); $buttons.Controls.Add($save); $buttons.Controls.Add($stop); [void]$rootLayout.Controls.Add($buttons,0,3)
 $status = [Windows.Forms.Label]::new(); $status.Tag='muted'; $status.Dock='Fill'; $status.AutoEllipsis=$true; $status.Text='●  配置文件：' + $ConfigPath; $status.Padding=[Windows.Forms.Padding]::new(22,9,18,0); [void]$rootLayout.Controls.Add($status,0,2)
+if ($profileWarning) {
+    $status.Text += ' · 当前安装的部分参数无法解析，已使用兼容选项'
+    $modelToolTip.SetToolTip($status, $profileWarning)
+}
 if ($LauncherEnvironment.ModelCatalogStatus -ne 'current-setup') {
     $status.Text += ' · 官方模型目录读取失败，名称使用兼容映射'
     $modelToolTip.SetToolTip($status, [string]$LauncherEnvironment.ModelCatalogError)
@@ -1052,7 +1181,7 @@ $officialImport.Add_Click({
             [Windows.Forms.MessageBox]::Show("端口 $p 上的 Strata 正在运行。官方 setup 可能需要检查或更新引擎，请先点击【停止 Strata】，再导入模型。",'请先停止 Strata','OK','Warning') | Out-Null
             return
         }
-        $startHere=Join-Path $Root 'START-HERE.bat'
+        $startHere=Join-Path $SourceRoot 'START-HERE.bat'
         if (-not (Test-Path -LiteralPath $startHere)) { throw '找不到官方 START-HERE.bat。' }
         $dataDir=''
         if (Test-Path -LiteralPath $OfficialSettingsPath) {
@@ -1060,7 +1189,7 @@ $officialImport.Add_Click({
         }
         if (-not $dataDir) { $dataDir=$LauncherEnvironment.DefaultDataDirectory }
         $picker=[Windows.Forms.FolderBrowserDialog]::new()
-        $picker.Description='选择只包含一个官方支持模型及其完整 GGUF 分片的目录。'
+        $picker.Description='选择单个模型的完整 GGUF 分片目录或 Inkling .strata 目录。'
         $picker.ShowNewFolderButton=$false
         $modelRoot=Join-Path $dataDir 'models'
         if (Test-Path -LiteralPath $modelRoot) { $picker.SelectedPath=$modelRoot }
@@ -1072,10 +1201,13 @@ $officialImport.Add_Click({
         $inspectOutput=(& $Py $inspectHelper $ggufDir 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw "本地模型检查失败：$inspectOutput" }
         $detected=$inspectOutput | ConvertFrom-Json
-        $answer=[Windows.Forms.MessageBox]::Show("将打开 Strata 官方 setup：`r`n`r`n本地模型目录：$ggufDir`r`n已识别：$($detected.family) / $($detected.model)，$($detected.shards) 个文件预检通过`r`n数据目录：$dataDir`r`n`r`n官方 setup 会再校验模型文件，并可能下载其他必要文件；下载源沿用 Strata 官方默认设置。完成后请重新打开启动器。",'官方导入本地模型','OKCancel','Information')
+        $answer=[Windows.Forms.MessageBox]::Show("将打开 Strata 官方 setup：`r`n`r`n本地模型目录：$ggufDir`r`n已识别：$($detected.family) / $($detected.model)，$($detected.shards) 个文件预检通过`r`n数据目录：$dataDir`r`n`r`n官方 setup 会再校验模型文件，并可能下载其他必要文件；下载源由 Strata 官方设置决定。Inkling 本地导入使用纯文本模式并关闭草稿。完成后请重新打开启动器。",'官方导入本地模型','OKCancel','Information')
         if ($answer -ne [Windows.Forms.DialogResult]::OK) { return }
         [void](Backup-OfficialSettings -Snapshot)
         $cmd='call "' + $startHere + '" --setup --family ' + $detected.family + ' --model ' + $detected.model + ' --gguf-dir "' + $ggufDir + '" --data-dir "' + $dataDir + '" --no-start'
+        if ($detected.family -eq 'inkling-2-mini') {
+            $cmd += ' --vision none --drafter off'
+        }
         Start-CmdCommand $cmd -KeepOpen
         $status.Text='官方模型导入已启动；完成后重新打开启动器即可看到新模型。'
     } catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'官方导入启动失败','OK','Error') | Out-Null }
@@ -1084,7 +1216,7 @@ $officialStart.Add_Click({
     try {
         $p=[int]$port.Value
         if (Port-Busy $p) { [Windows.Forms.MessageBox]::Show("端口 $p 已被占用。请先停止当前 Strata，再使用官方 START-HERE。",'端口占用','OK','Warning') | Out-Null; return }
-        $startHere=Join-Path $Root 'START-HERE.bat'
+        $startHere=Join-Path $SourceRoot 'START-HERE.bat'
         if (-not (Test-Path -LiteralPath $startHere)) { throw '找不到官方 START-HERE.bat。' }
         [void](Backup-OfficialSettings)
         Start-CmdCommand ('call "' + $startHere + '"') -KeepOpen
@@ -1093,7 +1225,7 @@ $officialStart.Add_Click({
 })
 $officialCheck.Add_Click({
     try {
-        $startHere=Join-Path $Root 'START-HERE.bat'
+        $startHere=Join-Path $SourceRoot 'START-HERE.bat'
         if (-not (Test-Path -LiteralPath $startHere)) { throw '找不到官方 START-HERE.bat。' }
         Start-CmdCommand ('call "' + $startHere + '" --check') -KeepOpen
         $status.Text='官方环境检查已在独立窗口启动。'
@@ -1108,7 +1240,7 @@ $officialUpdate.Add_Click({
         $answer=[Windows.Forms.MessageBox]::Show("更新器会从官方最新稳定 Release 及同系列补丁标签快进 Strata 源码，再运行官方安装更新。`r`n源码目录需保留 Git 检出；是否设置 upstream 不影响版本选择。不能快进时会停止，不会覆盖本地改动。`r`n模型文件不会重新下载。`r`n`r`n现在继续吗？",'官方更新','OKCancel','Information')
         if ($answer -ne [Windows.Forms.DialogResult]::OK) { return }
         [void](Backup-OfficialSettings -Snapshot)
-        Start-CmdCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $update + '" -StrataRoot "' + $Root + '"') -KeepOpen
+        Start-CmdCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $update + '" -StrataRoot "' + $SourceRoot + '"') -KeepOpen
         $status.Text='更新窗口已打开；请以窗口末尾的版本校验结果为准。'
     } catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'官方更新启动失败','OK','Error') | Out-Null }
 })
@@ -1121,7 +1253,7 @@ $updateEngine.Add_Click({
         $current=[string]$LauncherEnvironment.EngineVersion
         $answer=[Windows.Forms.MessageBox]::Show("从 Strata 官方签名更新源取这台电脑的最新引擎，替换 engine\（Qwen3.6 / Qwen3.8 / Swift 模型使用；DeepSeek 的 engine-dsv41 用旁边的 DeepSeek 按钮）。`r`n`r`n当前引擎：$current`r`n官方更新只在引擎低于兼容下限时才替换，所以平时不会升到最新；这个按钮直接取最新版，需要联网，下载约数百 MB。`r`n`r`n签名、逐文件哈希与试启动都通过后才会替换；旧引擎保留在 engine\.previous，可用官方 setup.py --rollback-engine 回退。模型文件和官方设置不会改动。`r`n`r`n现在继续吗？",'更新 Qwen 引擎','OKCancel','Information')
         if ($answer -ne [Windows.Forms.DialogResult]::OK) { return }
-        Start-CmdCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $update + '" -StrataRoot "' + $Root + '" -EngineOnly') -KeepOpen
+        Start-CmdCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $update + '" -StrataRoot "' + $SourceRoot + '" -EngineOnly') -KeepOpen
         $status.Text='引擎更新窗口已打开；完成后重新打开启动器查看引擎版本。'
     } catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'引擎更新启动失败','OK','Error') | Out-Null }
 })
@@ -1138,7 +1270,7 @@ $updateDeepSeekEngine.Add_Click({
         $current=[string]$LauncherEnvironment.DeepSeekEngineVersion
         $answer=[Windows.Forms.MessageBox]::Show("从 Strata 官方签名更新源取 DeepSeek 引擎，替换 engine-dsv41（DeepSeek-V4.1-Flash 专用；官方 UPDATE.bat 与 strata update 都不管它）。`r`n`r`n当前 DeepSeek 引擎：$current`r`n走的是官方安装流程末尾同一个升级函数：签名与逐文件哈希校验、只跑一次 strata-dsv41 --version 试启动，通过后才切到新包，旧的一代随后删除（只保留一代）。需要联网，下载约 400 MB。`r`n`r`n模型文件和官方设置不会改动；若旧引擎路径失效，会修正模型配置中的 exe/lib_dirs 路径。`r`n`r`n现在继续吗？",'更新 DeepSeek 引擎','OKCancel','Information')
         if ($answer -ne [Windows.Forms.DialogResult]::OK) { return }
-        Start-CmdCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $update + '" -StrataRoot "' + $Root + '" -DeepSeekEngineOnly') -KeepOpen
+        Start-CmdCommand ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $update + '" -StrataRoot "' + $SourceRoot + '" -DeepSeekEngineOnly') -KeepOpen
         $status.Text='DeepSeek 引擎更新窗口已打开；完成后重新打开启动器查看引擎版本。'
     } catch { [Windows.Forms.MessageBox]::Show($_.Exception.Message,'DeepSeek 引擎更新启动失败','OK','Error') | Out-Null }
 })
@@ -1248,7 +1380,27 @@ function Save-Settings {
         $new = Remove-StrataDeepSeekUnsupportedConfig -Config $new
     } elseif ($isOwnPath) {
         $a = [Collections.ArrayList]::new()
-        foreach ($item in (Set-StrataNativeContextArgs -ArgsList @($new.args) -MaxContext $contextValue)) { [void]$a.Add([string]$item) }
+        if ($contextValue -eq $initialContext) {
+            foreach ($item in $new.args) { [void]$a.Add([string]$item) }
+        } else {
+            if ($contextValue -gt $nativeLimit) { throw "当前引擎的上下文上限为 $nativeLimit。" }
+            foreach ($item in (Set-StrataNativeContextArgs -ArgsList @($new.args) -MaxContext $contextValue -Arch $cfg.arch)) { [void]$a.Add([string]$item) }
+        }
+        $kvChanged = $null -ne $nativeKv -and [string]$nativeKv.SelectedItem -ne $nativeKvCurrent
+        if ($cfg.arch -eq 'hy4-flash') {
+            if ($kvChanged -or $contextValue -ne $initialContext) {
+                if (-not $new.env) { $new | Add-Member -NotePropertyName env -NotePropertyValue ([pscustomobject]@{}) -Force }
+                $new.env | Add-Member -NotePropertyName HY4_FLASH_DIRECT_CONTEXT -NotePropertyValue ([string]$contextValue) -Force
+                if ($kvChanged) {
+                    $format = if ($nativeKv.SelectedItem -eq 'int8') { 'q8_0' } else { 'f16' }
+                    $new.env | Add-Member -NotePropertyName STRATA_HY4_FLASH_KV -NotePropertyValue $format -Force
+                    $new | Add-Member -NotePropertyName kv -NotePropertyValue ([string]$nativeKv.SelectedItem) -Force
+                }
+            }
+        } elseif ($kvChanged) {
+            $choice = if ($nativeKv.SelectedItem -ne '自动') { [string]$nativeKv.SelectedItem } else { $null }
+            Set-Arg $a '--kv' $choice
+        }
     } else {
     Set-Arg $a '--max-context' ([string]$contextValue)
     if ($contextValue -gt 262144) {
@@ -1259,7 +1411,9 @@ function Save-Settings {
         Set-Arg $a '--rope-scaling' $null
         Set-Arg $a '--rope-scale' $null
     }
-    Set-Arg $a '--kv' $(if([string]$kv.SelectedItem -eq 'fp16'){$null}else{[string]$kv.SelectedItem})
+    if ([string]$kv.SelectedItem -ne $flashKvCurrent) {
+        Set-Arg $a '--kv' $(if([string]$kv.SelectedItem -eq 'fp16'){$null}else{[string]$kv.SelectedItem})
+    }
     if ($kvResident.SelectedItem -eq '关闭') { Set-Arg $a '--kv-resident' $null } else { Set-Arg $a '--kv-resident' ([string]$kvResident.SelectedItem) }
     Set-Arg $a '--vram-reserve-mib' $(if([int]$reserve.Value -gt 0){NText $reserve}else{$null})
     if ($vision.Checked) {
@@ -1272,7 +1426,10 @@ function Save-Settings {
     $poolValue=[int]$poolWorkers.Value
     Set-Arg $a '--pool-workers' $(if ($poolValue -gt 0) { [string]$poolValue } else { $null })
     }
-    $new.args = @($a); $new.port = [int]$port.Value
+    $parallelChanged = $parallelEditable -and [string]$parallel.SelectedItem -ne $parallelCurrent
+    if ($parallelChanged -and $parallelFlag) { Set-Arg $a $parallelFlag ([string]$parallel.SelectedItem) }
+    $new.args = @($a)
+    $new | Add-Member -NotePropertyName port -NotePropertyValue ([int]$port.Value) -Force
     foreach ($speedId in $speedSwitchIds) {
         $control = $speedSwitchControls[$speedId]
         if ($control.Enabled -and [bool]$control.Checked -ne [bool]$speedSwitchInitial[$speedId]) {
@@ -1289,7 +1446,16 @@ function Save-Settings {
             if($new.PSObject.Properties['gpu_cards']){Assert-StrataGpuPlacementIdentity -Config $new -Cards @(Get-StrataNvidiaPlacementCards)}
         }
     }
-    if ([int]$parallel.SelectedItem -le 1) { $new.PSObject.Properties.Remove('parallel') } else { $new | Add-Member -NotePropertyName parallel -NotePropertyValue ([int]$parallel.SelectedItem) -Force }
+    if ($parallelChanged) {
+        if ([int]$parallel.SelectedItem -le 1 -and -not $isOwnPath) { $new.PSObject.Properties.Remove('parallel') }
+        else { $new | Add-Member -NotePropertyName parallel -NotePropertyValue ([int]$parallel.SelectedItem) -Force }
+    }
+    if (-not $script:generationSaved -and (Get-StrataGenerationState $usageControls $preset $sharedDefaults) -ceq $initialGenerationState) {
+        # Displayed engine defaults must not become explicit sampling overrides on a runtime-only save.
+        Backup-Once $ConfigPath; Atomic-Json $ConfigPath $new
+        Set-StrataLanMode -Path $LanModePath -Enabled ([bool]$lanAccess.Checked)
+        return $new
+    }
     $selectedPreset=[string]$preset.SelectedItem
     $sampling=[pscustomobject]@{temperature=[double](NText $temp);top_p=[double](NText $topP);top_k=[int]$topK.Value;min_p=[double](NText $minP);presence_penalty=[double](NText $presence);repetition_penalty=[double](NText $repeat);frequency_penalty=[double](NText $freq);penalty_last_n=[int]$lastN.Value}
     $savedSampling=Get-StrataSamplingForSave -Existing $new.sampling -Family $generationFamily -PresetName $selectedPreset -Edited $sampling -SeedText $seedText.Text
@@ -1310,6 +1476,7 @@ function Save-Settings {
         if([int]$maxOut.Value -gt 0){$s.max_tokens=[int]$maxOut.Value}
         if($seedText.Text.Trim() -and $null -ne $new.sampling.seed){$s.seed=[long]$new.sampling.seed}
     }
+    $script:generationSaved = $true
     if (Test-Path -LiteralPath $sharedPath) { Backup-Once $sharedPath }; Atomic-Json $sharedPath (Merge-StrataSharedDefaults -Existing $shared -Edited ([pscustomobject]$s))
     Set-StrataLanMode -Path $LanModePath -Enabled ([bool]$lanAccess.Checked)
     return $new

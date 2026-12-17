@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,7 +46,9 @@ def runtime_paths(root: Path | None = None) -> RuntimePaths:
     candidate = launcher.parent
     if root is None and not (candidate / "START-HERE.bat").is_file() and (candidate / "Strata" / "START-HERE.bat").is_file():
         candidate /= "Strata"
-    strata_root = (root or candidate).resolve()
+    strata_root = (root or Path(os.environ.get("STRATA_LAUNCHER_TEST_ROOT", candidate))).resolve()
+    if (strata_root / "terminal" / "setup.py").is_file():
+        strata_root /= "terminal"
     return RuntimePaths(
         root=strata_root,
         launcher=launcher,
@@ -83,19 +87,80 @@ def _arg_groups(args: Any) -> list[list[str]]:
     return groups
 
 
+def captured_args(config: dict[str, Any]) -> list[str]:
+    """Follow strata_control.user_args.capture, including hand edits since the last stamp."""
+    def by_flag(items):
+        result = {}
+        for group in _arg_groups(items):
+            result.setdefault(group[0], []).append(group)
+        return result
+
+    mine = by_flag(config.get("user_args"))
+    if isinstance(config.get("args_written"), list) and isinstance(config.get("args"), list):
+        written = by_flag(config["args_written"])
+        current = by_flag(config["args"])
+        for flag, groups in current.items():
+            if flag.startswith("--") and written.get(flag) != groups:
+                mine[flag] = groups
+        for flag in written.keys() - current.keys():
+            mine.pop(flag, None)
+    return [word for groups in mine.values() for group in groups for word in group]
+
+
 def effective_config(config: dict[str, Any]) -> dict[str, Any]:
-    """Use the engine's 0.2.1 user_args precedence before making a test snapshot."""
     result = dict(config)
     base = _arg_groups(config.get("args"))
-    user = _arg_groups(config.get("user_args"))
-    overridden = {group[0] for group in user if group[0].startswith("--")}
-    result["args"] = [word for group in base if group[0] not in overridden for word in group]
-    result["args"].extend(word for group in user for word in group)
+    user = captured_args(config)
+    overridden = {group[0] for group in _arg_groups(user) if group[0].startswith("--")}
+    result["args"] = [word for group in base if group[0] not in overridden for word in group] + user
     # The snapshot is an independently controlled run config. Leaving user_args in
     # it would let the server override its context, memory and vision conditions.
     result.pop("user_args", None)
     result.pop("args_written", None)
     return result
+
+
+NATIVE_LIMITS = {"qwen35moe": 262144, "inkling2_loop": 1048576, "qwen4exp_q4_lite": 1048576,
+                 "inkling2": 1048576, "inkling2_loop_text": 1048576,
+                 "hy4flash": 131072, "hy4-flash": 131072, "ling32": 262144}
+CONTEXT_FLAGS = {
+    "qwen4exp_q4_lite": ("--max-ctx", "--max-context", "--ctx"),
+    "ling32": ("--ctx",),
+    "hy4-flash": ("--context",),
+}
+
+
+def context_flag(config: dict[str, Any]) -> str:
+    flags = CONTEXT_FLAGS.get(config.get("arch"), ("--max-context", "--max-ctx"))
+    return next((flag for flag in flags if flag in (config.get("args") or [])), flags[0])
+
+
+def qwen4_options(config: dict[str, Any]) -> dict[str, Any]:
+    """Consult the installed build/engine gates, without starting a server or installing anything."""
+    root = runtime_paths().root
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from strata_control import qwen4_family as family, qwen4_fit
+
+    build = family.build_of_config(config)
+    backend = config.get("backend")
+    result = {"contexts": qwen4_fit.contexts_for(build)}
+    if family.kv_flag_wanted(backend):
+        result["kv"] = family.kv_choices(build, backend)
+    result["parallel"] = [1]
+    if (family.ENGINE_FILE_FLAGS["loop"] not in config["args"]
+            and family.parallel_offered(build, backend, env=family.saved_route_env(config))):
+        result["parallel"] = list(family.PARALLEL_CHOICES)
+    return result
+
+
+def native_limit(config: dict[str, Any]) -> int | None:
+    if config.get("arch") == "qwen4exp_q4_lite":
+        try:
+            return max(qwen4_options(config)["contexts"])
+        except (ImportError, AttributeError, OSError, ValueError, TypeError, KeyError):
+            return 524288 if "--max-ctx" in config.get("args", []) else 1048576
+    return NATIVE_LIMITS.get(config.get("arch"))
 
 
 def is_qwen36_own_path(config: dict[str, Any]) -> bool:
@@ -205,6 +270,17 @@ def snapshot_profile(
         native_context = (overrides or {}).get("--max-context")
         if native_context is not None and int(native_context) > 262144:
             raise ValueError("Qwen3.6 独立引擎的上下文上限为 262144")
+    limit = native_limit(config)
+    if limit and overrides:
+        # The generic tier builder adds Flash-Next's YaRN switches above 256K.
+        # These models use their own context handling and KV settings.
+        size = overrides.get("--max-context")
+        if size is None or not 0 < int(size) <= limit:
+            raise ValueError(f"当前模型仅支持 1 至 {limit} 的上下文长度")
+        flag = context_flag(config)
+        if config.get("arch") == "hy4-flash":
+            config["env"] = {**(config.get("env") or {}), "HY4_FLASH_DIRECT_CONTEXT": str(size)}
+        overrides = {flag: size}
     for flag, value in (overrides or {}).items():
         _set_arg(args, flag, value)
     config["args"] = args

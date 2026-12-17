@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 import setup
 
 
-DETAILS_PATH = ROOT / "launcher" / "data" / "calibration-details.json"
+DETAILS_PATH = runtime_paths().launcher / "data" / "calibration-details.json"
 ENGINE_DEFAULTS = {
     "--adapt-every": "4",
     "--adapt-swaps": "96",

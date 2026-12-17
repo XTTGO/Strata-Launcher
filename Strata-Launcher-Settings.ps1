@@ -14,7 +14,7 @@
 
 function Test-StrataOwnPathConfig {
     param($Config)
-    return [string]$Config.arch -eq 'qwen35moe'
+    return [string]$Config.arch -in @('qwen35moe','inkling2_loop','inkling2','inkling2_loop_text','hy4flash','hy4-flash','ling32','qwen4exp_q4_lite')
 }
 
 function Get-StrataQwenOnlyFlags {
@@ -61,7 +61,7 @@ function Get-StrataEffectiveArgs {
 
 function Sync-StrataUserArgsForSave {
     param($Config, [string[]]$OriginalArgs)
-    $managed = @('--max-context','--kv','--kv-resident','--vram-reserve-mib','--pool-workers',
+    $managed = @('--max-context','--max-ctx','--ctx','--context','--parallel','--slots','--batch','--kv','--kv-resident','--vram-reserve-mib','--pool-workers',
                  '--rope-scaling','--rope-scale','--vision','--reserve-mib','--cpu-threads',
                  '--dspark','--dspark-conf','--ssd-cache','--ssd-policy','--mmap-experts','--vram-experts',
                  '--prefill-chunk','--dspark-block','--tp','--experts')
@@ -160,18 +160,31 @@ function Get-StrataVisionConfigForSave {
     return $vision
 }
 
+function Get-StrataNativeContextLimit([string]$Arch) {
+    if ($Arch -in @('inkling2_loop','inkling2','inkling2_loop_text','qwen4exp_q4_lite')) { return 1048576 }
+    if ($Arch -in @('hy4flash','hy4-flash')) { return 131072 }
+    return 262144
+}
+
 function Set-StrataNativeContextArgs {
-    param([string[]]$ArgsList, [long]$MaxContext)
-    if ($MaxContext -lt 1 -or $MaxContext -gt 262144) {
+    param([string[]]$ArgsList, [long]$MaxContext, [string]$Arch = 'qwen35moe')
+    $limit = Get-StrataNativeContextLimit $Arch
+    if ($MaxContext -lt 1 -or $MaxContext -gt $limit) {
+        if ($Arch -ne 'qwen35moe') { throw "$Arch 上下文长度超出范围（上限 $limit）。" }
         throw 'Qwen3.6 native context limit is 262144; YaRN is unsupported.'
     }
     $updated = [Collections.ArrayList]::new()
     foreach ($item in $ArgsList) { [void]$updated.Add([string]$item) }
-    $index = $updated.IndexOf('--max-context')
+    $flags = @(Get-StrataContextFlags $Arch)
+    $index = -1
+    foreach ($flag in $flags) {
+        $index = $updated.IndexOf($flag)
+        if ($index -ge 0) { break }
+    }
     if ($index -ge 0 -and $index + 1 -lt $updated.Count) {
         $updated[$index + 1] = [string]$MaxContext
     } else {
-        [void]$updated.Add('--max-context')
+        [void]$updated.Add($flags[0])
         [void]$updated.Add([string]$MaxContext)
     }
     return ,@($updated)
@@ -205,8 +218,8 @@ function Merge-StrataSampling {
     [void]$merged.Remove('seed')
     if (-not [string]::IsNullOrWhiteSpace($SeedText)) {
         $seed = 0L
-        if (-not [long]::TryParse($SeedText.Trim(), [ref]$seed)) {
-            throw 'Seed must be an integer or left blank.'
+        if (-not [long]::TryParse($SeedText.Trim(), [ref]$seed) -or $seed -le 0) {
+            throw '随机种子应为正整数，留空表示随机。'
         }
         $merged['seed'] = $seed
     }
@@ -217,6 +230,11 @@ function Get-StrataModelCardSampling {
     param([string]$Family = 'qwen4exp', [bool]$Thinking = $true)
     switch ($Family) {
         'deepseek41' { return [ordered]@{ temperature = [decimal]1; top_p = [decimal]1 } }
+        # v0.2.32 serve/server_parts/http_api.py. Omitted keys stay engine-owned on save.
+        { $_ -in @('inkling2_loop','inkling2','inkling2_loop_text') } { return [ordered]@{ temperature = [decimal]1 } }
+        'ling32' { return [ordered]@{ temperature = [decimal]0.6; top_p = [decimal]0.95; top_k = [decimal]20 } }
+        'hy4flash' { return [ordered]@{ temperature = [decimal]0.9; top_p = [decimal]1 } }
+        'hy4-flash' { return [ordered]@{} } # GGUF has no card entry in this server
         'qwen35moe' {
             if ($Thinking) { return [ordered]@{ temperature = [decimal]1; top_p = [decimal]0.95; top_k = [decimal]20; presence_penalty = [decimal]1.5 } }
             return [ordered]@{ temperature = [decimal]0.7; top_p = [decimal]0.8; top_k = [decimal]20; presence_penalty = [decimal]1.5 }
@@ -233,9 +251,9 @@ function Get-StrataUsagePresets {
     $thinkingCard = Get-StrataModelCardSampling -Family $Family -Thinking $true
     $instructCard = Get-StrataModelCardSampling -Family $Family -Thinking $false
     $baseline = [ordered]@{
-        temperature = [decimal]1
-        top_p = $(if ($Family -eq 'deepseek41') { [decimal]1 } else { [decimal]0.95 })
-        top_k = $(if ($Family -eq 'deepseek41') { [decimal]64 } else { [decimal]20 })
+        temperature = [decimal]0
+        top_p = [decimal]1
+        top_k = [decimal]64
         min_p = [decimal]0
         presence_penalty = [decimal]0
         repetition_penalty = [decimal]1
@@ -256,10 +274,54 @@ function Get-StrataUsagePresets {
     return $presets
 }
 
+function Get-StrataEffortItems([string]$Family) {
+    $items = @('high','medium','low','none')
+    if ($Family -eq 'qwen4exp_q4_lite') { $items += 'xhigh' }
+    if ($Family -in @('hy4flash','ling32')) { $items += 'max' }
+    return $items
+}
+
+function Get-StrataDefaultEffort($Config, $Profile) {
+    if ($Profile.effort) { return [string]$Profile.effort }
+    if ($Config.arch -like 'inkling2*') { return 'low' }
+    if ($Config.arch -eq 'ling32' -and $Config.thinking -notin @('on','true','1','yes','high')) { return 'none' }
+    if ($Config.arch -eq 'qwen4exp_q4_lite') {
+        if ($Config.effort -eq 'off') { return 'none' }
+        if ($Config.effort -in @('low','high','xhigh')) { return [string]$Config.effort }
+        if ($Config.thinking -eq 'off') { return 'none' }
+    }
+    return 'high'
+}
+
+function Get-StrataOfficialValues([string]$Family, [string]$Effort, [bool]$Greedy) {
+    $presets = Get-StrataUsagePresets -Family $Family
+    $values = if ($Effort -eq 'none') { $presets['快速直答'] } else { $presets['Agent / 深度思考'] }
+    $values.effort = $Effort
+    if ($Greedy) {
+        $values.temperature = 0
+        $values.top_p = 1
+        $values.top_k = 64
+        $values.presence_penalty = 0
+    }
+    return $values
+}
+
+function Get-StrataGenerationState($Controls, $Selector, $SharedDefaults) {
+    $values = @([string]$Selector.SelectedItem, [string]$Controls.effort.SelectedItem, [string]$Controls.seed.Text,
+                [string]$Controls.budget_mode.SelectedItem, [string]$SharedDefaults.Checked)
+    foreach ($key in @('temperature','top_p','top_k','min_p','presence_penalty','repetition_penalty','frequency_penalty','penalty_last_n','max_tokens','reasoning_budget_tokens')) {
+        $values += [string]$Controls[$key].Value
+    }
+    return ($values -join [char]0)
+}
+
 function Set-StrataUsagePresetControls {
     param([string]$Name, [System.Collections.IDictionary]$Controls, [string]$Family = 'qwen4exp')
     $presets = Get-StrataUsagePresets -Family $Family
-    if ($Name -eq '官方默认') { $Name = 'Agent / 深度思考' }
+    if ($Name -eq '官方默认') {
+        if ($Controls.Contains('official_values')) { $presets[$Name] = $Controls.official_values }
+        else { $Name = 'Agent / 深度思考' }
+    }
     if (-not $presets.Contains($Name)) { throw "未知使用预设：$Name" }
     $values = $presets[$Name]
     $Controls.effort.SelectedItem = $values.effort
@@ -327,7 +389,8 @@ function Get-StrataSamplingForSave {
                  'experimental_speed_projection','strata_tune')
     if ($PresetName -eq '自定义') {
         $result = Merge-StrataSampling -Existing $Existing -Edited $Edited -SeedText $SeedText
-        if ($Family -eq 'deepseek41') {
+        if ($Family -eq 'ling32') { $result.PSObject.Properties.Remove('min_p') }
+        if ($Family -in @('deepseek41','ling32')) {
             foreach ($key in @('presence_penalty','frequency_penalty','repetition_penalty','penalty_last_n','repeat_penalty','repeat_last_n',
                                'experimental_speed_projection','strata_tune')) { $result.PSObject.Properties.Remove($key) }
         }
@@ -365,8 +428,9 @@ function Get-StrataReasoningBudgetValue {
 
 function Get-StrataReasoningEffortValue {
     param([string]$Family = 'qwen4exp', [string]$Choice, [int]$CustomNumber = 0)
-    if ($Choice -in @('none','low','medium','high')) { return $Choice }
-    throw '配置文件与共享默认值的思考强度仅支持 none/low/medium/high；DeepSeek 的 max 和 1–100 只能由 API 请求指定。'
+    $allowed = @(Get-StrataEffortItems $Family)
+    if ($Choice -in $allowed) { return $Choice }
+    throw "当前模型支持的思考强度为 $($allowed -join ' / ')。"
 }
 
 function Test-StrataGenerationOverrides {
@@ -398,14 +462,24 @@ function Test-StrataDeepSeekConfig {
     return ([string]$Config.exe) -match 'strata-dsv41|engine-dsv41'
 }
 
+function Get-StrataContextFlags([string]$Arch) {
+    switch ($Arch) {
+        'qwen4exp_q4_lite' { return @('--max-ctx','--max-context','--ctx') }
+        'hy4-flash' { return @('--context') }
+        'ling32' { return @('--ctx') }
+        default { return @('--max-context','--max-ctx') }
+    }
+}
+
 function Get-StrataInitialContext {
     param($Config)
-    $fallback = if (Test-StrataDeepSeekConfig -Config $Config) { '8192' } else { '131072' }
-    $argsList = [string[]]@($Config.args)
-    for ($i = 0; $i -lt $argsList.Count - 1; $i++) {
-        if ($argsList[$i] -eq '--max-context') { return [long]$argsList[$i + 1] }
+    $argsList = [string[]]@(Get-StrataEffectiveArgs -Config $Config)
+    foreach ($flag in (Get-StrataContextFlags $Config.arch)) {
+        $index = [Array]::IndexOf($argsList,$flag)
+        if ($index -ge 0 -and $index + 1 -lt $argsList.Count) { return [long]$argsList[$index + 1] }
     }
-    return [long]$fallback
+    if (Test-StrataDeepSeekConfig -Config $Config) { return 8192 }
+    return 131072
 }
 
 function Test-StrataDeepSeekExpertsSupported {
@@ -737,7 +811,7 @@ function Get-StrataApplicableSpeedSwitches {
     param($Config, [string]$Backend, [object[]]$Gpus = @())
     if (Test-StrataDeepSeekConfig -Config $Config) { return @('deepseek_speedups') }
     $ids = @()
-    $isFlash = -not [string]$Config.arch
+    $isFlash = (-not [string]$Config.arch -or $Config.arch -eq 'qwen4exp')
     if ($isFlash -and $Backend -in @('cuda','hip')) { $ids += 'faster_long_prompts' }
     if ($isFlash -and $Backend -eq 'cuda') {
         foreach ($gpu in @($Gpus)) {

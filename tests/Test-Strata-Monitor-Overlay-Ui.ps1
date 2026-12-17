@@ -38,7 +38,8 @@ public static class StrataMonitorOverlayUiProbe {
 '@
 
 $launcherRoot=(Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$strataRoot=Join-Path (Split-Path -Parent $launcherRoot) 'Strata'
+. (Join-Path $launcherRoot 'Strata-Launcher-Environment.ps1')
+$strataRoot=Get-StrataRuntimeRoot (Resolve-StrataLauncherRoot $launcherRoot)
 $overlay=Join-Path $launcherRoot 'Strata-Monitor-Overlay.ps1'
 $powershell=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $process=Start-Process -FilePath $powershell -ArgumentList @(

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from launcher.benchmark import official_tools, runner
 from launcher.benchmark.report import assess_completion, _expected_stage_records
-from tools import serve_load
+from launcher.benchmark.tools import serve_load
 
 
 class LoadInputLengths(unittest.TestCase):

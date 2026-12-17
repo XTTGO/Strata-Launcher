@@ -7,7 +7,7 @@ if (@($parseErrors).Count) { throw 'Updater cannot be parsed.' }
 foreach ($definition in @($ast.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst]},$false))) {
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-$root = 'C:\strata-test'
+$sourceRoot = 'C:\strata-test'
 $script:GitCalls = [Collections.ArrayList]::new()
 $script:FailureMode = 'tls'
 

@@ -98,13 +98,16 @@ def server_max_context(client: StrataClient, fallback: int = 0) -> int:
 def configured_max_context(server: OwnedServer) -> int:
     args = [str(x) for x in server.snapshot.config.get("args", [])]
     try:
-        index = args.index("--max-context")
+        from .models import context_flag
+        index = args.index(context_flag(server.snapshot.config))
         return int(args[index + 1])
     except (ValueError, IndexError, TypeError):
         return 0
 
 
 def _corpus(root: Path) -> str:
+    if root.name == "terminal" and (root / "setup.py").is_file():
+        root = root.parent
     files = [root / "README.md", root / "docs" / "DETAILS.md", root / "docs" / "AI_SETUP.md"]
     parts: list[str] = []
     for path in files:

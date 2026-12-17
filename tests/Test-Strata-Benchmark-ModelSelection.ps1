@@ -151,7 +151,8 @@ public static class BenchmarkModelListProbe {
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $launcher = (Resolve-Path 'launcher\Benchmark-Launcher.ps1').Path
 $workingDirectory = (Resolve-Path 'launcher').Path
-$root = Split-Path -Parent $workingDirectory
+. .\launcher\Strata-Launcher-Environment.ps1
+$root = Get-StrataRuntimeRoot (Split-Path -Parent $workingDirectory)
 $expectedModelCount = @(Get-ChildItem -LiteralPath $root -Filter 'strata-*.json' -File | Where-Object {
     if ($_.Name -like '*.shared-settings.json') { return $false }
     try {
@@ -163,7 +164,7 @@ $expectedModelCount = @(Get-ChildItem -LiteralPath $root -Filter 'strata-*.json'
 if ($expectedModelCount -lt 1) { throw 'FAIL: no valid model configuration found for UI verification' }
 $process = Start-Process -FilePath $powershell -ArgumentList @(
     '-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',('"' + $launcher + '"')
-) -WorkingDirectory $workingDirectory -PassThru
+) -WorkingDirectory $workingDirectory -WindowStyle Hidden -PassThru
 
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(10)

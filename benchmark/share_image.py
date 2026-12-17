@@ -114,12 +114,14 @@ def render_share_svg(summary: dict[str, Any]) -> str:
         ("并发输入", load_contexts if "load" in selected else "未选择"),
         ("并发档位", " / ".join(str(x) for x in request.get("load_clients") or []) if "load" in selected else "未选择"),
         ("并发负载", f"每档 {request.get('load_rounds', 3)} 轮 · {request.get('load_max_tokens', 256)} tokens" if "load" in selected else "未选择"),
-        ("Strata", f"v{hardware.get('strata_engine_version')}" if hardware.get("strata_engine_version") else "版本未记录"),
+        ("Strata", hardware.get("strata_release") or "版本未记录"),
+        ("引擎", f"v{hardware.get('strata_engine_version')}" if hardware.get("strata_engine_version") else "版本未记录"),
         ("模型数", model_count),
     ]
     for index, (label, value) in enumerate(metadata):
-        row, col = divmod(index, 4)
-        text(66 + col * 372, 153 + row * 34, f"{label}  {value}", 14, 550)
+        row, col = divmod(index, 5)
+        x = ((66, 360, 655, 960, 1250), (66, 360, 760, 1020, 1280))[row][col]
+        text(x, 153 + row * 34, f"{label}  {value}", 14, 550)
 
     # Compact machine configuration.
     rect(48, 218, 1504, 78)

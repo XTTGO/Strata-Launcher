@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from benchmark.models import runtime_paths
+from benchmark.models import captured_args, effective_config, qwen4_options, runtime_paths
 
 
 def _publisher(spec: dict, model_spec: dict) -> str:
@@ -61,11 +61,74 @@ def build_catalog(setup_module) -> list[dict[str, str]]:
             source = _source_label(family, model, spec, {})
             label = f"{spec['title']} ({source}) {model}" if source else name
             catalog.append({"model_name": name, "arch": str(spec.get("arch") or ""), "label": label})
+    for key in ("INKLING", "HY4", "LING32", "QWEN4"):
+        module = getattr(setup_module, key.lower() + "_family", None)
+        for spec in getattr(setup_module, key + "_FAMILIES", {}).values():
+            for model in spec["models"]:
+                name = (module.model_key(model) if hasattr(module, "model_key")
+                        else f"{spec['name']}-{model.lower()}")
+                arch = spec["arch"]
+                if key == "HY4" and model in getattr(getattr(setup_module, "hy4_gguf", None), "BUILDS", {}):
+                    arch = "hy4-flash"
+                catalog.append({"model_name": name, "arch": arch,
+                                "label": f"{spec['title']} {model}"})
     return catalog
+
+
+def profile_info(path: Path) -> dict:
+    """Resolve the selected config afresh. Catalog entries are not per-install settings."""
+    cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    from strata_control import user_args
+
+    mine = user_args.capture(cfg) if hasattr(user_args, "capture") else captured_args(cfg)
+    effective = user_args.merge(cfg["args"], mine) if hasattr(user_args, "merge") else effective_config(cfg)["args"]
+    profile = {"args": effective, "user_args": mine}
+    cfg = {**cfg, "args": effective}
+    arch = cfg.get("arch")
+    try:
+        if arch == "qwen4exp_q4_lite":
+            from serve import qwen4_kind
+            profile.update(qwen4_options(cfg))
+            profile["effort"] = qwen4_kind.effort_default({**cfg, "reasoning_effort": None}) or "high"
+        elif arch == "ling32":
+            from serve import ling32_kind
+            profile["effort"] = ling32_kind.config_effort({**cfg, "reasoning_effort": None})
+        elif arch in ("inkling2_loop", "inkling2", "inkling2_loop_text"):
+            from serve import inkling_dialect
+            profile["effort"] = inkling_dialect.normalize_effort(None)
+        elif arch == "qwen35moe":
+            from serve.server_parts import http_api
+            mtp = effective[effective.index("--mtp") + 1] if "--mtp" in effective[:-1] else "0"
+            profile["greedy"] = http_api.mtp_greedy_default(arch, str(mtp).lower() not in ("off", "0", "false"))
+    except (ImportError, AttributeError, KeyError, TypeError, OSError, ValueError) as exc:
+        profile["warning"] = str(exc)
+    return profile
+
+
+def component_info(path: Path) -> dict[str, str]:
+    """Resolve the installed component without downloading. The server verifies hashes at start."""
+    from strata_control import engine_component as ec
+
+    try:
+        cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+        root = path.parent
+        components = root / "components" if (root / "portable/Strata/settings.json").is_file() else None
+        exe = Path(ec.expand(cfg["exe"], cfg, root=components, full=False))
+        build = exe.with_name("BUILD.json")
+        version = json.loads(build.read_text(encoding="utf-8-sig")).get("version", "") if build.exists() else ""
+        return {"path": str(exe), "version": version}
+    except (OSError, ValueError, ec.EngineMissing, ec.EngineIntegrityError) as exc:
+        return {"error": str(exc)}
 
 
 if __name__ == "__main__":
     sys.path.insert(0, str(runtime_paths().root))
     import setup
 
-    print(json.dumps(build_catalog(setup), ensure_ascii=True))
+    if sys.argv[1:2] == ["--component"]:
+        result = component_info(Path(sys.argv[2]))
+    elif sys.argv[1:2] == ["--profile"]:
+        result = profile_info(Path(sys.argv[2]))
+    else:
+        result = build_catalog(setup)
+    print(json.dumps(result, ensure_ascii=True))

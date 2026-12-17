@@ -10,21 +10,23 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Strata-Launcher-Environment.ps1')
 # The same rule the launcher uses: the parent folder, or a "Strata" folder beside the launcher.
-$root = if ($StrataRoot) {
+$sourceRoot = if ($StrataRoot) {
     [IO.Path]::GetFullPath($StrataRoot)
 } else {
     [IO.Path]::GetFullPath((Resolve-StrataLauncherRoot -LauncherDirectory $PSScriptRoot))
 }
-$startHere = Join-Path $root 'START-HERE.bat'
+$root = Get-StrataRuntimeRoot $sourceRoot
+Initialize-StrataRuntime $root
+$startHere = Join-Path $sourceRoot 'START-HERE.bat'
 
 function Invoke-GitCommand([string[]]$GitArguments, [switch]$OpenSsl) {
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         if ($OpenSsl) {
-            $output = @(& git -c http.sslBackend=openssl -C $root @GitArguments 2>&1)
+            $output = @(& git -c http.sslBackend=openssl -C $sourceRoot @GitArguments 2>&1)
         } else {
-            $output = @(& git -C $root @GitArguments 2>&1)
+            $output = @(& git -C $sourceRoot @GitArguments 2>&1)
         }
         $code = $LASTEXITCODE
     } finally {
@@ -58,7 +60,7 @@ function Get-GitOutput([string[]]$GitArguments) {
 }
 
 function Update-Source {
-    if (-not (Test-Path -LiteralPath (Join-Path $root '.git'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot '.git'))) {
         throw '此 Strata 源码目录不是 Git 检出，无法自动取得稳定版源码。请从官方 Release 下载稳定版源码并迁移安装，再运行更新。'
     }
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -67,7 +69,7 @@ function Update-Source {
     $top = Get-GitOutput @('rev-parse', '--show-toplevel')
     if ($top.Code -ne 0 -or @($top.Lines).Count -ne 1 -or
             -not [string]::Equals([IO.Path]::GetFullPath([string]$top.Lines[0]).TrimEnd('\'),
-                                  $root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+                                  $sourceRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
         throw "Strata 根目录不是 Git 工作树顶层：$root"
     }
     $branch = Get-GitOutput @('symbolic-ref', '-q', '--short', 'HEAD')
@@ -114,7 +116,7 @@ function Update-Source {
 }
 
 function Get-SourceEngineVersion {
-    $cmakePath = Join-Path $root 'CMakeLists.txt'
+    $cmakePath = Get-StrataEngineSourcePath $root
     if (-not (Test-Path -LiteralPath $cmakePath -PathType Leaf)) { throw "更新后缺少：$cmakePath" }
     $cmake = Get-Content -LiteralPath $cmakePath -Raw -Encoding UTF8
     $sourceMatch = [regex]::Match($cmake, '(?m)^project\(strata\s+VERSION\s+(\d+(?:\.\d+)+)\b')
@@ -488,6 +490,7 @@ try {
         exit 0
     }
     [void](Update-Source)
+    $root = Get-StrataRuntimeRoot $sourceRoot
     if ($SourceOnly) {
         Write-Host 'Strata 源码快进检查完成；按要求未运行引擎更新。'
         exit 0

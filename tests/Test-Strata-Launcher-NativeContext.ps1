@@ -15,4 +15,10 @@ if ($updated[3] -ne '262144') { throw 'Context was not updated.' }
 if ($updated[5] -ne 'auto' -or $updated[7] -ne '2' -or $updated[9] -ne '9000') { throw 'Native model flags changed.' }
 try { [void](Set-StrataNativeContextArgs -ArgsList $original -MaxContext 524288); throw 'Expected context guard.' }
 catch { if ($_.Exception.Message -eq 'Expected context guard.') { throw } }
+foreach ($arch in 'inkling2_loop','qwen4exp_q4_lite','ling32','hy4flash') {
+    if (-not (Test-StrataOwnPathConfig ([pscustomobject]@{arch=$arch}))) { throw "Missing architecture: $arch" }
+}
+$ink = @('--native','ink.strata','--max-context','32768','--draft','off','--vram-experts-gb','8.06')
+$changed = Set-StrataNativeContextArgs -ArgsList $ink -MaxContext 524288 -Arch inkling2_loop
+if (($changed -join ' ') -ne '--native ink.strata --max-context 524288 --draft off --vram-experts-gb 8.06') { throw 'Inkling arguments changed.' }
 'Native context arguments passed.'

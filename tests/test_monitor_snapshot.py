@@ -57,7 +57,7 @@ class MonitorSnapshotTests(unittest.TestCase):
         self.assertIsNone(output["devices"][0]["util"])
 
     def test_read_only_authenticated_telemetry_poll(self):
-        strata_root = SOURCE.parent.parent / "Strata"
+        strata_root = pathlib.Path(os.environ.get("STRATA_ROOT", SOURCE.parent.parent / "Strata"))
         if not (strata_root / "strata_cli" / "client.py").is_file():
             self.skipTest("sibling Strata source is required for the packaged launcher workflow")
 

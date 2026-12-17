@@ -46,8 +46,20 @@ def normalize_uniform_config(config: dict[str, Any], *, phase: str, slots: int) 
         raise ValueError(f"未知统一测试阶段：{phase}")
     if not 1 <= slots <= 8:
         raise ValueError("统一测试并发槽数必须在 1 到 8 之间")
-    if config.get("arch") == "qwen35moe":
-        raise ValueError("Qwen3.6 独立引擎暂不支持统一配置模式")
+    from .models import NATIVE_LIMITS, _arg_groups
+
+    if config.get("arch") in NATIVE_LIMITS:
+        # These engines manage KV and caching themselves. Never inject Flash-Next flags.
+        normalized = copy.deepcopy(config)
+        normalized["parallel"] = slots if phase == "load" else 1
+        normalized.pop("vision", None)
+        reset = {"--vision", "--vision-reader", "--vision-shard", "--vision-device", "--vision-max-pixels",
+                 "--conversation-cache-dir", "--conversation-cache-gb", "--parallel", "--batch", "--slots"}
+        if config["arch"].startswith("inkling2") and phase != "cache":
+            normalized["conversation_cache_gb"] = 0
+        normalized["args"] = [word for group in _arg_groups(normalized.get("args"))
+                              if group[0] not in reset for word in group]
+        return normalized
     normalized = copy.deepcopy(config)
     options = _options([str(value) for value in normalized.get("args") or []])
     for key in RESET_OPTIONS:
@@ -62,7 +74,7 @@ def normalize_uniform_config(config: dict[str, Any], *, phase: str, slots: int) 
 
 def _signature(config: dict[str, Any]) -> dict[str, Any]:
     options = _options([str(value) for value in config.get("args") or []])
-    return {"args": {key: options.get(key) for key in COMPARISON_OPTIONS},
+    return {"arch": config.get("arch"), "args": {key: options.get(key) for key in COMPARISON_OPTIONS},
             "parallel": config.get("parallel"), "vision": config.get("vision")}
 
 
@@ -73,6 +85,8 @@ def validate_uniform_compatibility(configs: list[dict[str, Any]]) -> None:
     expected = _signature(configs[0])
     for index, config in enumerate(configs[1:], 2):
         actual = _signature(config)
+        if actual["arch"] != expected["arch"]:
+            raise ValueError("不同架构的 KV 和缓存参数无法统一，请分开测试")
         if actual != expected:
             changed = sorted(key for key in COMPARISON_OPTIONS
                              if expected["args"][key] != actual["args"][key])

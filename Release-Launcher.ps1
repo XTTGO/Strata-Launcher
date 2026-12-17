@@ -204,6 +204,7 @@ if ($NoRelease) { Say "已推送（-NoRelease）：Release 与资产需手工创
 Say "创建 GitHub Release 并上传资产"
 if (-not $PythonPath) {
     $candidates = @(
+        (Join-Path $StrataRoot 'terminal\.venv\Scripts\python.exe'),
         (Join-Path $StrataRoot '.venv\Scripts\python.exe'),
         (Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source)
     )

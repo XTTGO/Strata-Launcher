@@ -218,7 +218,7 @@ def _effective_model_context(run_dir: Path, model_id: str, request: dict[str, An
     args = snapshot.get("args") or []
     if not isinstance(args, list):
         return None
-    for option in ("--max-context", "--ctx-size"):
+    for option in ("--max-context", "--max-ctx", "--context", "--ctx", "--ctx-size"):
         try:
             value = args[args.index(option) + 1]
             parsed = int(value)
@@ -482,7 +482,7 @@ def _md_snapshot_settings(run_dir: Path, model_id: str, phase: str = "solo", uni
     if not isinstance(config, dict):
         return None
     args = [str(item) for item in config.get("args") or []]
-    safe_flags = {"--max-context", "--kv", "--kv-resident", "--vram-reserve-mib", "--prefill",
+    safe_flags = {"--max-context", "--max-ctx", "--ctx", "--context", "--kv", "--kv-resident", "--vram-reserve-mib", "--prefill",
                   "--mtp", "--spec", "--expert-vram", "--batch", "--rope-scaling", "--rope-scale",
                   "--yarn-orig-ctx", "--vision"}
     if uniform:
@@ -624,8 +624,10 @@ def _md_report(summary: dict[str, Any], records: list[dict[str, Any]] | None = N
         lines.append("- GPU：" + " / ".join(_md_cell(gpu.get("name")) for gpu in gpus) + "。")
     if hardware.get("installed_ram_bytes"):
         lines.append(f"- 内存：{_fmt(hardware['installed_ram_bytes'] / 1024**3)} GiB。")
+    if hardware.get("strata_release"):
+        lines.append(f"- Strata 版本：{_md_cell(hardware['strata_release'])}。")
     if hardware.get("strata_engine_version"):
-        lines.append(f"- Strata 版本：{_md_cell(hardware['strata_engine_version'])}。")
+        lines.append(f"- Strata 引擎版本：{_md_cell(hardware['strata_engine_version'])}。")
     if hardware.get("strata_git_revision"):
         lines.append(f"- Strata commit：{_md_cell(hardware['strata_git_revision'])}。")
     if hardware.get("gpu_power_limits"):
@@ -800,8 +802,9 @@ def _html_report(summary: dict[str, Any], records: list[dict[str, Any]] | None =
                     f"<span class='bar-value'>{_fmt(value)} {unit} <small>(范围 {_fmt(stats.get('min'))}–{_fmt(stats.get('max'))})</small></span>"
                     "</div>"
                 )
+        chart_body = "".join(chart_rows) or '<p class="muted">暂无有效数据</p>'
         performance_charts.append(
-            f"<section class='chart card'><h3>{label}</h3>{''.join(chart_rows) or '<p class=\"muted\">暂无有效数据</p>'}</section>"
+            f"<section class='chart card'><h3>{label}</h3>{chart_body}</section>"
         )
     cards = []
     capability_rows=[]
@@ -973,7 +976,7 @@ code{{background:#eef2f6;padding:2px 5px;border-radius:4px}}.links a{{margin-rig
 <h2>并发吞吐对比</h2><section class="card chart">{''.join(load_charts) or '<p class="muted">暂无并发数据</p>'}</section><div class="table-wrap"><table><thead><tr><th>模型</th><th>输入档</th><th>实测输入 tokens</th><th>客户端</th>{slot_header}<th>缓存复用上限</th><th>输出重叠秒</th><th>总 tok/s</th><th>单请求 tok/s</th><th>TTFT P50/P95</th><th>延迟 P50/P95</th><th>错误</th></tr></thead><tbody>{''.join(load_rows) or empty_load_rows}</tbody></table></div>
 <h2 id="run-parameters">本次测试参数</h2>{uniform_html}<div class="table-wrap"><table class="parameters"><tbody>{''.join(parameter_rows) or '<tr><td class="empty">清单未记录测试参数</td></tr>'}</tbody></table></div>
 <h3>模型配置快照</h3><div class="table-wrap"><table><thead><tr><th>模型</th><th>配置路径</th><th>配置 SHA-256</th><th>服务端口</th></tr></thead><tbody>{''.join(model_parameter_rows) or '<tr><td colspan="4" class="empty">清单未记录模型快照</td></tr>'}</tbody></table></div>{phase_settings_html}
-<h2>环境与口径</h2><p>系统：{html.escape(str((summary.get('hardware') or {}).get('platform') or '未获取'))}<br>CPU：{html.escape(str((summary.get('hardware') or {}).get('cpu') or '未获取'))}<br>RAM 总量：{_fmt((summary.get('hardware') or {}).get('installed_ram_bytes', 0) / (1024**3))} GiB<br>Strata 版本：<code>{html.escape(str((summary.get('hardware') or {}).get('strata_engine_version') or '未记录'))}</code><br>Strata commit：<code>{html.escape(str((summary.get('hardware') or {}).get('strata_git_revision') or '未获取'))}</code></p>{power_html}<p>RAM、Strata RSS 与 VRAM 峰值来自约 1 秒间隔采样；短于采样间隔的瞬时峰值可能未被捕获。性能阶段按设置轮数重复；Needle、并发和稳定性按清单所选档位执行。容量探测仅在选中时执行。实际 token 数和失败详情以逐项记录为准。</p>
+<h2>环境与口径</h2><p>系统：{html.escape(str((summary.get('hardware') or {}).get('platform') or '未获取'))}<br>CPU：{html.escape(str((summary.get('hardware') or {}).get('cpu') or '未获取'))}<br>RAM 总量：{_fmt((summary.get('hardware') or {}).get('installed_ram_bytes', 0) / (1024**3))} GiB<br>Strata 版本：<code>{html.escape(str((summary.get('hardware') or {}).get('strata_release') or '未记录'))}</code><br>Strata 引擎版本：<code>{html.escape(str((summary.get('hardware') or {}).get('strata_engine_version') or '未记录'))}</code><br>Strata commit：<code>{html.escape(str((summary.get('hardware') or {}).get('strata_git_revision') or '未获取'))}</code></p>{power_html}<p>RAM、Strata RSS 与 VRAM 峰值来自约 1 秒间隔采样；短于采样间隔的瞬时峰值可能未被捕获。性能阶段按设置轮数重复；Needle、并发和稳定性按清单所选档位执行。容量探测仅在选中时执行。实际 token 数和失败详情以逐项记录为准。</p>
 <h2 id="all-results">全部逐项结果（{len(records)} 条）</h2>{filters}<div class="table-wrap"><table id="results-table"><thead><tr><th>模型</th><th>阶段</th><th>用例</th><th>轮次</th><th>状态</th><th>常用指标</th><th>完整原始字段</th></tr></thead><tbody>{''.join(detail_rows) or '<tr><td colspan="7" class="empty">暂无原始记录</td></tr>'}</tbody></table></div>
 <p class="links"><a href="report.md">Markdown</a><a href="summary.json">Summary JSON</a><a href="raw-results.jsonl">Raw JSONL</a></p></main>
 <script>
@@ -1168,7 +1171,9 @@ def _html_overview_preview(summary: dict[str, Any], share_svg: str | None = None
                        f"<span><b>并发负载</b> 每档 {html.escape(str(load_rounds))} 轮 · {html.escape(str(load_max_tokens))} tokens</span>"]
     engine_version = hardware.get("strata_engine_version")
     engine_version_label = f"v{engine_version}" if engine_version else "未记录"
-    meta_items.append(f"<span><b>Strata</b> {html.escape(engine_version_label)}</span>")
+    if hardware.get("strata_release"):
+        meta_items.append(f"<span><b>Strata</b> {html.escape(hardware['strata_release'])}</span>")
+    meta_items.append(f"<span><b>引擎</b> {html.escape(engine_version_label)}</span>")
     run_date = str(manifest.get("created_at") or summary.get("generated_at") or "未记录")
     run_date = run_date.replace("T", " ").replace("+00:00", " UTC")
     records = summary.get("record_count", 0)
@@ -1179,7 +1184,8 @@ def _html_overview_preview(summary: dict[str, Any], share_svg: str | None = None
     capacity_html = _capacity_table_html(summary)
     performance_html = (f'<section class="panel"><div class="panel-title"><h2>输入上下文与生成速度</h2><p>Decode 中位数为主；显示 Prompt / 引擎预填充作补充</p></div><div class="table-wrap"><table class="context-table"><thead><tr><th>模型</th>{"".join(f"<th>{html.escape(label.upper())}</th>" for label in case_labels)}</tr></thead><tbody>{"".join(context_rows) or "<tr><td>暂无性能数据</td></tr>"}</tbody></table></div><p class="footnote">数字是各档位实测中位数，n 为有效样本数；范围显示重复测试的 min–max。配置上限与真实输入长度不同，跨模型比较时请核对输入档、配置和 Strata 版本。</p></section>'
                         if "performance" in selected else "")
-    load_html = (f'<section class="panel"><div class="panel-title"><h2>并发时单独一条请求的速度</h2><p>主指标：单请求首 token 后解码 tok/s；总吞吐为辅助</p></div><p class="callout">单请求解码速度不含首 token 等待。总吞吐统计该档所有请求。TTFT 和完成延迟包含排队等待；缓存复用与输出重叠来自本次实测。</p><div class="table-wrap"><table class="load-table"><thead><tr><th>模型</th><th>输入档与实测 tokens</th><th>并发客户端</th><th>引擎槽数</th><th>单请求解码速度（主指标）</th><th>总吞吐（辅助）</th><th>TTFT P50 / P95</th><th>完成延迟 P50 / P95</th><th>错误</th></tr></thead><tbody>{"".join(load_rows) or "<tr><td colspan=\"9\">未执行并发测试</td></tr>"}</tbody></table></div></section>'
+    load_body = "".join(load_rows) or '<tr><td colspan="9">未执行并发测试</td></tr>'
+    load_html = (f'<section class="panel"><div class="panel-title"><h2>并发时单独一条请求的速度</h2><p>主指标：单请求首 token 后解码 tok/s；总吞吐为辅助</p></div><p class="callout">单请求解码速度不含首 token 等待。总吞吐统计该档所有请求。TTFT 和完成延迟包含排队等待；缓存复用与输出重叠来自本次实测。</p><div class="table-wrap"><table class="load-table"><thead><tr><th>模型</th><th>输入档与实测 tokens</th><th>并发客户端</th><th>引擎槽数</th><th>单请求解码速度（主指标）</th><th>总吞吐（辅助）</th><th>TTFT P50 / P95</th><th>完成延迟 P50 / P95</th><th>错误</th></tr></thead><tbody>{load_body}</tbody></table></div></section>'
                  if "load" in selected else "")
     quick_note = "Agent 仅表示内置题集断言通过；Needle 表示本次召回命中。"
     if "load" in selected:

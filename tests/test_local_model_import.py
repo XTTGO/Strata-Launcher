@@ -48,6 +48,14 @@ class LocalModelImportTests(unittest.TestCase):
     def test_multi_file_model_is_recognized_and_checked(self):
         sys.path.insert(0, str(ROOT))
         import setup
+        if not hasattr(setup, "MULTI_FILE_FAMILIES"):
+            # v0.2.32 replaced the old multi-file family with shape-specific packs.
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, setup.inkling_family.build_file("SQ-10")).touch()
+                result = self.run_helper(directory)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("size mismatch", result.stderr.lower())
+            return
         family, spec = next(iter(setup.MULTI_FILE_FAMILIES.items()))
         model, meta = next(iter(spec["models"].items()))
         with tempfile.TemporaryDirectory() as directory:

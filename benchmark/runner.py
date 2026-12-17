@@ -16,7 +16,7 @@ import psutil
 
 from .agent_eval import load_cases, run_agent_case
 from .capacity import run_capacity_probe
-from .models import ModelProfile, discover_profiles, is_qwen36_own_path, profile_to_dict, revalidate_profile, runtime_paths, snapshot_profile
+from .models import NATIVE_LIMITS, context_flag, ModelProfile, discover_profiles, is_qwen36_own_path, profile_to_dict, revalidate_profile, runtime_paths, snapshot_profile
 from .official_tools import LOAD_MAX_TOKENS, LOAD_ROUNDS, LOAD_WORDS, benchmark_tool_path, run_load, run_needle
 from .processes import CREATE_NO_WINDOW, OwnedServer, ensure_ports_free, query_nvidia, start_server, stop_server
 from .report import assess_completion, read_records, render_reports
@@ -327,6 +327,15 @@ def _git_revision(root: Path) -> str | None:
         return None
 
 
+def _release_tag(root: Path) -> str | None:
+    try:
+        result = subprocess.run(["git", "describe", "--tags", "--exact-match", "--match", "v[0-9]*"],
+                                cwd=root, capture_output=True, text=True, timeout=10, creationflags=CREATE_NO_WINDOW)
+        return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _engine_version(root: Path) -> str | None:
     """Read the version of the engine this benchmark will launch, not the source checkout."""
     engine_dir = root / "engine"
@@ -384,6 +393,7 @@ def collect_hardware(paths: Any) -> dict[str, Any]:
         "installed_ram_bytes": psutil.virtual_memory().total,
         "gpus": query_nvidia(),
         "strata_git_revision": _git_revision(paths.root),
+        "strata_release": _release_tag(paths.root),
         "strata_engine_version": _engine_version(paths.root),
         "engine": _file_fact(paths.root / "engine" / "strata.exe"),
     }
@@ -528,6 +538,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
     paths = runtime_paths(Path(args.root) if args.root else None)
     report_root = Path(args.report_root).resolve() if args.report_root else paths.reports
     profiles = _resolve_models(paths.root, args.model or [])
+    native = any(p.config.get("arch") in NATIVE_LIMITS for p in profiles)
     uniform = True
     preset = PRESETS[args.preset]
     stages = [x.strip() for x in (args.stages.split(",") if args.stages else preset["stages"]) if x.strip()]
@@ -569,9 +580,10 @@ def run_benchmark(args: argparse.Namespace) -> int:
                 source_scalings = set()
                 for profile in profiles:
                     options = [str(value) for value in profile.config.get("args") or []]
-                    if "--max-context" not in options:
+                    flag = context_flag(profile.config)
+                    if flag not in options:
                         raise ValueError("原配置缺少模型上限；请在 Benchmark 中选择模型上限档位")
-                    source_caps.add(int(options[options.index("--max-context") + 1]))
+                    source_caps.add(int(options[options.index(flag) + 1]))
                     source_scalings.add(tuple(
                         options[options.index(flag) + 1] if flag in options and options.index(flag) + 1 < len(options) else None
                         for flag in ("--rope-scaling", "--rope-scale", "--yarn-orig-ctx")
@@ -606,7 +618,7 @@ def run_benchmark(args: argparse.Namespace) -> int:
         "model_max_context": (args.max_context if args.max_context is not None
                               else effective_tiers[0] if args.context_tiers and len(effective_tiers) == 1
                               else "多档" if args.context_tiers else "原配置"),
-        "experimental_context_scaling": any(tier is not None and tier > NATIVE_CONTEXT_LIMIT for tier in effective_tiers),
+        "experimental_context_scaling": not native and any(tier is not None and tier > NATIVE_CONTEXT_LIMIT for tier in effective_tiers),
         "max_concurrency": max(load_clients, default=0),
         "load_clients": load_clients,
         "load_input_lengths": [label for label, _ in selected_load_cases],
@@ -625,6 +637,11 @@ def run_benchmark(args: argparse.Namespace) -> int:
             request["uniform_phases"]["cache"] = "prompt-cache 6, parallel 1"
         if "load" in stages:
             request["uniform_phases"]["load"] = f"prompt-cache 0, parallel {max(load_clients, default=1)}"
+        if native:
+            request["uniform_phases"] = {
+                phase: f"原生 KV 与缓存策略，parallel {max(load_clients) if phase == 'load' else 1}"
+                for phase in request["uniform_phases"]
+            }
     if matrix_mode:
         request.update({
             "models": [{**profile_to_dict(item.profile), "source_model_id": item.source_model_id,
@@ -640,7 +657,16 @@ def run_benchmark(args: argparse.Namespace) -> int:
         atomic_json(Path(args.pointer), {"run_dir": str(dirs.root), "controller_pid": os.getpid(), "created_at": utc_now()})
     manifest = read_json(dirs.manifest, {}) or {}
     run_id = str(manifest.get("run_id"))
-    atomic_json(dirs.hardware, collect_hardware(paths))
+    hardware = collect_hardware(paths)
+    if native and len(profiles) == 1 and profiles[0].config["exe"].startswith("component:"):
+        # The main engine may be absent or at a different version.
+        helper = paths.launcher / "model_catalog.py"
+        result = subprocess.run([str(paths.python), str(helper), "--component", str(profiles[0].config_path)],
+                                cwd=paths.root, capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW)
+        component = json.loads(result.stdout) if result.returncode == 0 else {}
+        hardware["engine"] = _file_fact(Path(component["path"])) if component.get("path") else {}
+        hardware["strata_engine_version"] = component.get("version")
+    atomic_json(dirs.hardware, hardware)
     update_manifest(dirs, state="running", started_at=utc_now(), controller_pid=os.getpid())
     write_status(dirs, state="running", total_rounds=args.rounds, current=0, message="Benchmark 已开始")
     fatal_error: str | None = None

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -25,9 +26,15 @@ from pathlib import Path
 # This copy lives in launcher/benchmark/tools. In a standalone source checkout,
 # Strata is its sibling; in an installed launcher it is the parent project.
 _candidate_root = Path(__file__).resolve().parents[3]
-ROOT = _candidate_root if (_candidate_root / "setup.py").is_file() else _candidate_root / "Strata"
+ROOT = _candidate_root if any((_candidate_root / name).is_file() for name in ("setup.py", "terminal/setup.py")) else _candidate_root / "Strata"
 SOURCES = [("docs", "*.md"), ("src", "*.cpp"), ("src", "*.cu"), ("include", "*.hpp"), ("serve", "*.py"), ("tools", "*.py"),
            ("third_party/llama.cpp/docs", "*.md")]
+ROOT = Path(os.environ.get("STRATA_LAUNCHER_TEST_ROOT", ROOT))
+if (ROOT / "terminal/setup.py").is_file():
+    ROOT /= "terminal"
+if ROOT.name == "terminal" and (ROOT / "setup.py").is_file():
+    SOURCES = [("../docs", "*.md"), ("../engine/src", "*.cpp"), ("../engine/src", "*.cu"),
+               ("../engine/include", "*.hpp"), ("serve", "*.py"), ("tools", "*.py")]
 WORDS = ["amber", "falcon", "quartz", "willow", "copper", "harbor", "saffron", "glacier", "orchid", "lantern",
          "meadow", "cobalt", "juniper", "tundra", "velvet", "ember"]
 CHARS_PER_TOKEN = 3.2
